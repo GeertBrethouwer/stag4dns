@@ -1,0 +1,6 @@
+! Laminar Poiseuille flow from rest (constant pressure gradient); exact u = bforce/(2 nu) y (ly - y)
+&dns
+ nx=8, ny=32, nz=8, lx=1.0, ly=2.0, lz=1.0, gamma_y=1.5,
+ visc=0.1, forcing='cpg', bforce=0.2, init_type='zero', noise=0.0,
+ cfl=1.0, nsteps=100000000, tend=100.0, nlog=2000, nstat=1, tstat_start=99.9, nrestart=100000000
+/

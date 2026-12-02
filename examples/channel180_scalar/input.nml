@@ -1,0 +1,10 @@
+! Turbulent channel Re_b = 5600 (Re_tau ~ 180) with a passive scalar, Pr = 0.71,
+! theta = 0 at the bottom wall and 1 at the top wall (production grid: see channel180)
+&dns
+ nx=64, ny=64, nz=64, lx=12.566370614359172, ly=2.0, lz=4.1887902047863905, gamma_y=1.8,
+ visc=3.5714285714285714e-4, forcing='cfr', ubulk=1.0,
+ init_type='poiseuille', noise=0.4,
+ scalar=.true., kappa=5.0301810865191147e-4, sc_bot=0.0, sc_top=1.0, sc_init='linear',
+ cfl=1.0, nsteps=100000000, tend=300.0,
+ nlog=20, nstat=10, tstat_start=200.0, nrestart=2000, timers=.true.
+/

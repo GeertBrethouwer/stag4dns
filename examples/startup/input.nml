@@ -1,0 +1,9 @@
+! Laminar channel start-up from rest (constant pressure gradient) at a time step
+! ~500x above the explicit wall-normal diffusion limit: tests the implicit scheme.
+! Exact: u = F/(2nu) y(L-y) - sum_{n odd} 4 F L^2/(nu pi^3 n^3) sin(n pi y/L) exp(-nu (n pi/L)^2 t)
+&dns
+ nx=8, ny=64, nz=8, lx=10.0, ly=2.0, lz=10.0, gamma_y=1.8,
+ visc=0.1, forcing='cpg', bforce=0.2, init_type='zero', noise=0.0,
+ implicit_y=.true., dt_fixed=0.1, nsteps=100000000, tend=0.99999,
+ nlog=100000, nstat=1, tstat_start=0.9999, nrestart=100000000
+/

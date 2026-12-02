@@ -1,0 +1,184 @@
+!-----------------------------------------------------------------------
+! stag4dns -- real-to-real ("half-complex") FFTs in x (x-pencil) and z
+! (z-pencil).  Half-complex layout (FFTW R2HC convention):
+!   a(1)       = Re c_0
+!   a(m+1)     = Re c_m      m = 1..n/2
+!   a(n-m+1)   = Im c_m      m = 1..n/2-1
+! Because the periodic 4th-order Laplacian is a symmetric circulant,
+! cosine and sine parts share the same eigenvalue: the Poisson problem
+! stays real and the decomposition of wavenumbers is trivial.
+!
+!   CPU build : FFTW3 r2r plans
+!   GPU build : cuFFT D2Z/Z2D (-D_GPU) + device pack/unpack kernels
+! Transforms are unnormalised (normalisation done in the Poisson solver).
+!-----------------------------------------------------------------------
+module mod_fft
+  use, intrinsic :: iso_c_binding
+  use mod_types
+  use mod_decomp, only: nx, nz, nxl, nyx, nyz, nzl
+#ifdef _GPU
+  use cufft
+  use openacc
+#endif
+  implicit none
+  private
+  public :: fft_init, fft_finalize, fft_x_fwd, fft_x_bwd, fft_z_fwd, fft_z_bwd
+#ifdef _GPU
+  integer :: pxf, pxb, pzf, pzb
+  complex(rp), allocatable :: cxb(:,:,:), czb(:,:,:)
+#else
+  include 'fftw3.f03'
+  type(c_ptr) :: pxf, pxb, pzf, pzb
+#endif
+contains
+  !
+  subroutine fft_init(px, pz)
+    real(rp), intent(inout) :: px(nx, nyx, nzl), pz(nxl, nyz, nz)
+#ifdef _GPU
+    integer :: istat, nb
+    integer(acc_handle_kind) :: istream
+    allocate(cxb(nx/2+1, nyx, nzl), czb(nxl, nyz, nz/2+1))
+    !$acc enter data create(cxb, czb)
+    ! x: contiguous transforms, batch = nyx*nzl
+    istat = cufftPlanMany(pxf, 1, [nx], [nx], 1, nx, [nx/2+1], 1, nx/2+1, CUFFT_D2Z, nyx*nzl)
+    istat = istat + cufftPlanMany(pxb, 1, [nx], [nx/2+1], 1, nx/2+1, [nx], 1, nx, CUFFT_Z2D, nyx*nzl)
+    ! z: strided transforms (stride nxl*nyz), batch = nxl*nyz
+    nb = nxl*nyz
+    istat = istat + cufftPlanMany(pzf, 1, [nz], [nz], nb, 1, [nz/2+1], nb, 1, CUFFT_D2Z, nb)
+    istat = istat + cufftPlanMany(pzb, 1, [nz], [nz/2+1], nb, 1, [nz], nb, 1, CUFFT_Z2D, nb)
+    ! all OpenACC kernels run on the synchronous queue: cuFFT uses the same CUDA stream
+    istream = acc_get_cuda_stream(acc_async_sync)
+    istat = istat + cufftSetStream(pxf, istream)
+    istat = istat + cufftSetStream(pxb, istream)
+    istat = istat + cufftSetStream(pzf, istream)
+    istat = istat + cufftSetStream(pzb, istream)
+    if (istat /= 0) write(*,*) 'stag4dns WARNING: cuFFT plan creation returned ', istat
+#else
+    pxf = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_R2HC], FFTW_ESTIMATE)
+    pxb = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_HC2R], FFTW_ESTIMATE)
+    pzf = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], nxl*nyz, 1, pz, [nz], nxl*nyz, 1, [FFTW_R2HC], FFTW_ESTIMATE)
+    pzb = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], nxl*nyz, 1, pz, [nz], nxl*nyz, 1, [FFTW_HC2R], FFTW_ESTIMATE)
+#endif
+  end subroutine fft_init
+  !
+  subroutine fft_finalize()
+#ifdef _GPU
+    integer :: istat
+    istat = cufftDestroy(pxf); istat = cufftDestroy(pxb)
+    istat = cufftDestroy(pzf); istat = cufftDestroy(pzb)
+    !$acc exit data delete(cxb, czb)
+    deallocate(cxb, czb)
+#else
+    call fftw_destroy_plan(pxf); call fftw_destroy_plan(pxb)
+    call fftw_destroy_plan(pzf); call fftw_destroy_plan(pzb)
+#endif
+  end subroutine fft_finalize
+  !
+  subroutine fft_x_fwd(px)
+    real(rp), intent(inout) :: px(nx, nyx, nzl)
+#ifdef _GPU
+    integer :: istat, i, j, k, m, n
+    n = nx
+    !$acc host_data use_device(px, cxb)
+    istat = cufftExecD2Z(pxf, px, cxb)
+    !$acc end host_data
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, nzl
+      do j = 1, nyx
+        do i = 1, n
+          m = i-1
+          if (m <= n/2) then
+            px(i,j,k) = real(cxb(m+1,j,k), rp)
+          else
+            px(i,j,k) = aimag(cxb(n-m+1,j,k))
+          end if
+        end do
+      end do
+    end do
+#else
+    call fftw_execute_r2r(pxf, px, px)
+#endif
+  end subroutine fft_x_fwd
+  !
+  subroutine fft_x_bwd(px)
+    real(rp), intent(inout) :: px(nx, nyx, nzl)
+#ifdef _GPU
+    integer :: istat, j, k, m, n
+    real(rp) :: re, im
+    n = nx
+    !$acc parallel loop collapse(3) default(present) private(re, im)
+    do k = 1, nzl
+      do j = 1, nyx
+        do m = 0, n/2
+          re = px(m+1,j,k)
+          if (m == 0 .or. m == n/2) then
+            im = 0._rp
+          else
+            im = px(n-m+1,j,k)
+          end if
+          cxb(m+1,j,k) = cmplx(re, im, rp)
+        end do
+      end do
+    end do
+    !$acc host_data use_device(px, cxb)
+    istat = cufftExecZ2D(pxb, cxb, px)
+    !$acc end host_data
+#else
+    call fftw_execute_r2r(pxb, px, px)
+#endif
+  end subroutine fft_x_bwd
+  !
+  subroutine fft_z_fwd(pz)
+    real(rp), intent(inout) :: pz(nxl, nyz, nz)
+#ifdef _GPU
+    integer :: istat, i, j, k, m, n
+    n = nz
+    !$acc host_data use_device(pz, czb)
+    istat = cufftExecD2Z(pzf, pz, czb)
+    !$acc end host_data
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, n
+      do j = 1, nyz
+        do i = 1, nxl
+          m = k-1
+          if (m <= n/2) then
+            pz(i,j,k) = real(czb(i,j,m+1), rp)
+          else
+            pz(i,j,k) = aimag(czb(i,j,n-m+1))
+          end if
+        end do
+      end do
+    end do
+#else
+    call fftw_execute_r2r(pzf, pz, pz)
+#endif
+  end subroutine fft_z_fwd
+  !
+  subroutine fft_z_bwd(pz)
+    real(rp), intent(inout) :: pz(nxl, nyz, nz)
+#ifdef _GPU
+    integer :: istat, i, j, m, n
+    real(rp) :: re, im
+    n = nz
+    !$acc parallel loop collapse(3) default(present) private(re, im)
+    do m = 0, n/2
+      do j = 1, nyz
+        do i = 1, nxl
+          re = pz(i,j,m+1)
+          if (m == 0 .or. m == n/2) then
+            im = 0._rp
+          else
+            im = pz(i,j,n-m+1)
+          end if
+          czb(i,j,m+1) = cmplx(re, im, rp)
+        end do
+      end do
+    end do
+    !$acc host_data use_device(pz, czb)
+    istat = cufftExecZ2D(pzb, czb, pz)
+    !$acc end host_data
+#else
+    call fftw_execute_r2r(pzb, pz, pz)
+#endif
+  end subroutine fft_z_bwd
+end module mod_fft

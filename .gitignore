@@ -1,0 +1,20 @@
+build/
+/stag4dns
+/test_ops
+/test_poisson
+/test_energy
+/test_conv
+*.o
+*.mod
+__pycache__/
+# run output
+*.bin
+restart.hdr
+log.out
+log_scalar.out
+stats.out
+stats_scalar.out
+timers.out
+tswave.dat
+scmode.dat
+ops_ny64.txt

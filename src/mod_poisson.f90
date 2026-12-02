@@ -1,0 +1,128 @@
+!-----------------------------------------------------------------------
+! stag4dns -- direct pressure Poisson solver
+!
+!   (Dx Gx + Dz Gz + Dy Gy) p = rhs
+!
+! x, z : half-complex FFTs; the 4th-order staggered Laplacian has the
+!        modified wavenumber  lam(th) = -[ (9/4)sin(th/2) - (1/12)sin(3th/2) ]^2/d^2
+! y    : for every (kx,kz) a real banded system (Lyp + lam I) p = rhs with
+!        half-bandwidth <= 4, solved by on-the-fly Gaussian elimination
+!        (one GPU thread per wavenumber pair, coalesced along i).
+!        The (0,0) mode is singular (pressure defined up to a constant):
+!        its last equation is replaced by p(ny) = 0.
+!-----------------------------------------------------------------------
+module mod_poisson
+  use mod_types
+  use mod_decomp
+  use mod_fft
+  use mod_grid, only: lyp, dx, dz
+  use mod_timer
+  implicit none
+  private
+  public :: poisson_init, poisson_finalize, poisson_solve, band_wk
+  real(rp), allocatable :: px(:,:,:), pz(:,:,:), lamx(:), lamz(:)
+  ! workspace of the banded y-solvers (U factor), shared by the Poisson and
+  ! implicit-viscous solvers (never active at the same time)
+  real(rp), allocatable :: band_wk(:,:,:,:)
+contains
+  !
+  subroutine poisson_init()
+    integer :: m, kk
+    real(rp) :: th
+    allocate(px(nx,nyx,nzl), pz(nxl,nyz,nz), band_wk(nxl,nbmax,ny,nzl), lamx(nx), lamz(nz))
+    px = 0; pz = 0; band_wk = 0
+    do m = 0, nx-1
+      kk = min(m, nx-m); th = 2*pi*kk/nx
+      lamx(m+1) = -((9._rp/4)*sin(th/2) - (1._rp/12)*sin(1.5_rp*th))**2/dx**2
+    end do
+    do m = 0, nz-1
+      kk = min(m, nz-m); th = 2*pi*kk/nz
+      lamz(m+1) = -((9._rp/4)*sin(th/2) - (1._rp/12)*sin(1.5_rp*th))**2/dz**2
+    end do
+    !$acc enter data copyin(px, pz, band_wk, lamx, lamz)
+    call fft_init(px, pz)
+  end subroutine poisson_init
+  !
+  subroutine poisson_finalize()
+    call fft_finalize()
+    !$acc exit data delete(px, pz, band_wk, lamx, lamz)
+    deallocate(px, pz, band_wk, lamx, lamz)
+  end subroutine poisson_finalize
+  !
+  ! in: rhs in a y-pencil array (no halos); out: solution (same array)
+  subroutine poisson_solve(py)
+    real(rp), intent(inout) :: py(nxl, ny, nzl)
+    call tic('poisson:transpose'); call transpose_y_to_x(py, px); call toc('poisson:transpose')
+    call tic('poisson:fft');       call fft_x_fwd(px);            call toc('poisson:fft')
+    call tic('poisson:transpose'); call transpose_x_to_y(px, py)
+                                   call transpose_y_to_z(py, pz); call toc('poisson:transpose')
+    call tic('poisson:fft');       call fft_z_fwd(pz);            call toc('poisson:fft')
+    call tic('poisson:transpose'); call transpose_z_to_y(pz, py); call toc('poisson:transpose')
+    call tic('poisson:band_solve');call band_solve(py);           call toc('poisson:band_solve')
+    call tic('poisson:transpose'); call transpose_y_to_z(py, pz); call toc('poisson:transpose')
+    call tic('poisson:fft');       call fft_z_bwd(pz);            call toc('poisson:fft')
+    call tic('poisson:transpose'); call transpose_z_to_y(pz, py)
+                                   call transpose_y_to_x(py, px); call toc('poisson:transpose')
+    call tic('poisson:fft');       call fft_x_bwd(px);            call toc('poisson:fft')
+    call tic('poisson:transpose'); call transpose_x_to_y(px, py); call toc('poisson:transpose')
+  end subroutine poisson_solve
+  !
+  subroutine band_solve(ph)
+    real(rp), intent(inout) :: ph(nxl, ny, nzl)
+    real(rp) :: r(-nbmax:nbmax), lam, b, f, d, s, norm
+    integer  :: i, j, k, m, n, c, nxl_, nzl_, ny_, io, ko
+    logical  :: zmode
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny; io = ioff; ko = koff
+    norm = 1._rp/(real(nx,rp)*real(nz,rp))
+    !$acc parallel loop gang vector collapse(2) default(present) private(r)
+    do k = 1, nzl_
+      do i = 1, nxl_
+        lam   = lamx(io+i) + lamz(ko+k)
+        zmode = (io+i == 1 .and. ko+k == 1)
+        ! forward elimination (unit-diagonal U stored in band_wk, rhs overwritten by y)
+        !$acc loop seq
+        do j = 1, ny_
+          !$acc loop seq
+          do m = -nbmax, nbmax
+            r(m) = lyp(m,j)
+          end do
+          r(0) = r(0) + lam
+          b = ph(i,j,k)*norm
+          if (zmode .and. j == ny_) then
+            r(:) = 0._rp; r(0) = 1._rp; b = 0._rp
+          end if
+          !$acc loop seq
+          do m = -nbmax, -1
+            c = j+m
+            if (c >= 1) then
+              f = r(m)
+              if (f /= 0._rp) then
+                !$acc loop seq
+                do n = 1, nbmax
+                  if (m+n <= nbmax) r(m+n) = r(m+n) - f*band_wk(i,n,c,k)
+                end do
+                b = b - f*ph(i,c,k)
+              end if
+            end if
+          end do
+          d = 1._rp/r(0)
+          !$acc loop seq
+          do n = 1, nbmax
+            band_wk(i,n,j,k) = r(n)*d
+          end do
+          ph(i,j,k) = b*d
+        end do
+        ! back substitution
+        !$acc loop seq
+        do j = ny_-1, 1, -1
+          s = ph(i,j,k)
+          !$acc loop seq
+          do n = 1, nbmax
+            if (j+n <= ny_) s = s - band_wk(i,n,j,k)*ph(i,j+n,k)
+          end do
+          ph(i,j,k) = s
+        end do
+      end do
+    end do
+  end subroutine band_solve
+end module mod_poisson

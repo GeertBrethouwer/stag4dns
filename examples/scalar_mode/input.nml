@@ -1,0 +1,11 @@
+! Passive-scalar eigenmode advected by laminar Poiseuille flow (centre-line velocity 1, h = 1),
+! Pe = U_c h / kappa = 500, alpha = 1: tests scalar convection + diffusion against an exact eigenvalue.
+! 1) python3 ../../tools/os_scalar.py 500 1.0 128   -> scmode.dat   (c = 0.96837728 - 0.03362275 i)
+! 2) run stag4dns;  3) python3 ../../tools/check_scmode.py
+&dns
+ nx=48, ny=64, nz=4, lx=6.283185307179586, ly=2.0, lz=0.5, gamma_y=1.5,
+ visc=1.3333333333333333e-4, forcing='cpg', bforce=2.6666666666666667e-4,
+ init_type='tswave', ts_amp=0.0,
+ scalar=.true., kappa=2.0e-3, sc_bot=0.0, sc_top=0.0, sc_init='mode', sc_amp=1.0e-2,
+ cfl=0.8, nsteps=100000000, tend=40.0, nlog=10, nstat=1000000, nrestart=100000000
+/
