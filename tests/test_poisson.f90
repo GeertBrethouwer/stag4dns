@@ -9,13 +9,14 @@
 program test_poisson
   use mpi
   use mod_types
-  use mod_param, only: lx, ly, lz, gamma_y
+  use mod_param, only: lx, lz, grid_type, grid_alpha
   use mod_decomp
   use mod_grid
   use mod_poisson
   use mod_rhs
   use mod_diag, only: max_divergence
   implicit none
+  real(rp), parameter :: ly = 2._rp   ! wall distance; tests use y in [0,2] (yc, yf shifted by +1)
   real(rp), allocatable, dimension(:,:,:) :: u, v, w, p, py, pt
   integer :: ierr, i, j, k, ip1, ip2, ig, kg
   real(rp) :: err, gerr, shift, gshift, dmax, t, t0
@@ -26,9 +27,10 @@ program test_poisson
     call get_command_argument(1, arg); read(arg,*) ip1
     call get_command_argument(2, arg); read(arg,*) ip2
   end if
-  lx = 2*pi; ly = 2; lz = pi; gamma_y = 2.0_rp
+  lx = 2*pi; lz = pi; grid_type = 'tanh'; grid_alpha = 4.0_rp
   call decomp_init(48, 40, 24, ip1, ip2)
   call grid_init()
+    yc = yc + 1._rp; yf = yf + 1._rp   ! test functions are written for y in [0, 2]
   call poisson_init()
   allocate(u(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), v(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
            w(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), p(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &

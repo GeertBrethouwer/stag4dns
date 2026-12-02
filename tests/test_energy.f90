@@ -11,25 +11,27 @@
 program test_energy
   use mpi
   use mod_types
-  use mod_param, only: lx, ly, lz, gamma_y
+  use mod_param, only: lx, lz, grid_type, grid_alpha
   use mod_decomp
   use mod_grid
   use mod_poisson
   use mod_rhs
   use mod_scalar
   implicit none
+  real(rp), parameter :: ly = 2._rp   ! wall distance; tests use y in [0,2] (yc, yf shifted by +1)
   real(rp), allocatable, dimension(:,:,:) :: u, v, w, p, ru, rv, rw, py, sc, rs
   integer :: ierr, icase, nyarg
   character(len=16) :: arg
   real(rp) :: prod, sabs, g(2)
   call MPI_Init(ierr)
-  lx = 2*pi; ly = 2; lz = pi; gamma_y = 1.8_rp
+  lx = 2*pi; lz = pi; grid_type = 'tanh'; grid_alpha = 3.6_rp
   nyarg = 48
   if (command_argument_count() >= 1) then
     call get_command_argument(1, arg); read(arg,*) nyarg
   end if
   call decomp_init(32, nyarg, 32, 0, 0)
   call grid_init()
+    yc = yc + 1._rp; yf = yf + 1._rp   ! test functions are written for y in [0, 2]
   call poisson_init()
   allocate(u(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), v(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
            w(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), p(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
@@ -49,7 +51,7 @@ program test_energy
          '   relative to sum|u.C(u)| =', g(1)/g(2)
     ! scalar variance: random scalar, walls theta = 0
     call make_scalar()
-    call scalar_rhs(u, v, w, sc, rs, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp)
+    call scalar_rhs(u, v, w, sc, rs, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp)
     call scalar_production(prod, sabs)
     call MPI_Allreduce([prod, sabs], g, 2, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
     if (myid == 0) write(*,'(a,i2,a,es11.3,a,es11.3)') ' case', icase, ':  sum(s.C(s)) =', g(1), &
@@ -147,7 +149,7 @@ contains
       end do
     end do
     !$acc update device(sc)
-    call update_bcs_s(sc, 0._rp, 0._rp)
+    call update_bcs_s(sc, 'D', 'D', 0._rp, 0._rp, yc)
   end subroutine make_scalar
   subroutine scalar_production(prod, sabs)
     real(rp), intent(out) :: prod, sabs

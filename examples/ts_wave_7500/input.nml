@@ -1,0 +1,22 @@
+!======================================================================================================
+!  Growing TS wave, Re = 7500, alpha = 1 (Orszag 1971: c = 0.24989154 + 0.00223497 i, omega_i = 2.23498e-3)
+!  1) python3 ../../tools/os_mode.py --re 7500 --alpha 1.0 --ny 65 --grid tanh --galpha 3.0 -o mode.in
+!  2) run, 3) python3 ../../tools/check_mode.py
+!  Implicit viscous terms (visc_theta = 0.5): dt set by the advective cfl.
+!======================================================================================================
+&grid
+  nx = 48, nz = 4, ny = 65, lx = 6.283185307179586, lz = 0.5
+  grid_type = 'tanh', grid_alpha = 3.0
+/
+&physics
+  re = 7500., forcing = 'cfr', ubulk = 0.6666666666666667, visc_theta = 0.5
+/
+&time
+  nstep = 1000000, tmax = 150.0, cfl = 1.0, dt = 0.01
+/
+&init
+  init_type = 'mode', mode_file = 'mode.in', mode_kx = 1, mode_kz = 0, init_amp = 1.e-5
+/
+&output
+  iout_log = 20, iout_stats = 0, iout_save_stats = 0, iout_restart = 0, mode_log_kx = 1, mode_log_kz = 0
+/

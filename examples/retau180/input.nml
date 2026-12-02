@@ -1,0 +1,27 @@
+!======================================================================================================
+!  Turbulent channel, Re = U_b h / nu = 2800 (Re_tau ~ 180), box 4 pi x 2 x 4/3 pi, with a passive scalar
+!  (Pr = 0.71, s = +1 at the bottom wall, -1 at the top wall). Coarse grid for testing; production DNS
+!  with 4th-order FD: about 256 x 129 x 192 points (dx+ ~ 9, dz+ ~ 4, dy+_wall ~ 0.6).
+!======================================================================================================
+&grid
+  nx = 64, nz = 64, ny = 65, lx = 12.566370614359172, lz = 4.1887902047863905
+  grid_type = 'tanh', grid_alpha = 3.6
+/
+&physics
+  re = 2800., forcing = 'cfr', ubulk = 1.0, visc_theta = 0.0
+/
+&time
+  nstep = 100000000, tmax = 300., cfl = 1.2, dt = 1.e-3
+/
+&init
+  init_type = 'noise', init_amp = 0.25
+/
+&output
+  iout_log = 50, iout_stats = 10, iout_save_stats = 1000, iout_restart = 5000, tstats_start = 200.
+  timing = .true.
+/
+&scalars
+  nscal = 1
+  pr(1) = 0.71, scal_theta(1) = 0.0
+  sbc_bot(1) = 'D', sval_bot(1) = 1.0, sbc_top(1) = 'D', sval_top(1) = -1.0, sinit(1) = 'linear'
+/

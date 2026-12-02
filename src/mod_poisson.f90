@@ -19,7 +19,7 @@ module mod_poisson
   use mod_timer
   implicit none
   private
-  public :: poisson_init, poisson_finalize, poisson_solve, band_wk
+  public :: poisson_init, poisson_finalize, poisson_solve, band_wk, filter_xz
   real(rp), allocatable :: px(:,:,:), pz(:,:,:), lamx(:), lamz(:)
   ! workspace of the banded y-solvers (U factor), shared by the Poisson and
   ! implicit-viscous solvers (never active at the same time)
@@ -66,6 +66,45 @@ contains
     call tic('poisson:fft');       call fft_x_bwd(px);            call toc('poisson:fft')
     call tic('poisson:transpose'); call transpose_x_to_y(px, py); call toc('poisson:transpose')
   end subroutine poisson_solve
+  !
+  ! spectral filter in x and z of a y-pencil field (used for initial disturbances):
+  !   kind 1 ('noise'): keep 0 < |mx| <= ax or 0 < |mz| <= az (all |mx| <= ax, |mz| <= az, not (0,0))
+  !   kind 2 ('large'): keep (mx = 0 or n1 <= mx <= ax) and (mz = 0 or n1 <= |mz| <= az), not (0,0)
+  ! (mx, mz: integer wavenumbers; the mean (0,0) is always removed)
+  subroutine filter_xz(py, kind, ax, az, n1)
+    real(rp), intent(inout) :: py(nxl, ny, nzl)
+    integer, intent(in) :: kind, ax, az, n1
+    integer :: i, j, k, mx, mz, io, ko, nxl_, nzl_, ny_, nx_, nz_
+    real(rp) :: norm
+    logical :: keep, inx, inz
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny; nx_ = nx; nz_ = nz; io = ioff; ko = koff
+    norm = 1._rp/(real(nx,rp)*real(nz,rp))
+    call transpose_y_to_x(py, px); call fft_x_fwd(px); call transpose_x_to_y(px, py)
+    call transpose_y_to_z(py, pz); call fft_z_fwd(pz); call transpose_z_to_y(pz, py)
+    !$acc parallel loop collapse(3) default(present) private(keep, inx, inz)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+          mx = min(io+i-1, nx_-(io+i-1)); mz = min(ko+k-1, nz_-(ko+k-1))
+          if (kind == 1) then
+            keep = (mx <= ax .and. mz <= az)
+          else
+            inx = (mx == 0) .or. (mx >= n1 .and. mx <= ax)
+            inz = (mz == 0) .or. (mz >= n1 .and. mz <= az)
+            keep = inx .and. inz
+          end if
+          if (mx == 0 .and. mz == 0) keep = .false.
+          if (keep) then
+            py(i,j,k) = py(i,j,k)*norm
+          else
+            py(i,j,k) = 0._rp
+          end if
+        end do
+      end do
+    end do
+    call transpose_y_to_z(py, pz); call fft_z_bwd(pz); call transpose_z_to_y(pz, py)
+    call transpose_y_to_x(py, px); call fft_x_bwd(px); call transpose_x_to_y(px, py)
+  end subroutine filter_xz
   !
   subroutine band_solve(ph)
     real(rp), intent(inout) :: ph(nxl, ny, nzl)

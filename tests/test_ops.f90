@@ -6,10 +6,11 @@
 program test_ops
   use mpi
   use mod_types
-  use mod_param, only: ly, gamma_y
+  use mod_param, only: grid_type, grid_alpha
   use mod_decomp
   use mod_grid
   implicit none
+  real(rp), parameter :: ly = 2._rp   ! wall distance; tests use y in [0,2] (yc, yf shifted by +1)
   integer :: ierr, it, n, j, m, iu
   integer, parameter :: nres = 5
   integer :: nys(nres) = [32, 64, 128, 256, 512]
@@ -18,12 +19,13 @@ program test_ops
   real(rp), allocatable :: f(:), g(:)
   real(rp) :: s, ex, ub, ut, k0
   call MPI_Init(ierr)
-  ly = 2._rp; gamma_y = 1.8_rp
+  grid_type = 'tanh'; grid_alpha = 3.6_rp
   k0 = 1.3_rp   ! test-function wavenumber
   do it = 1, nres
     n = nys(it)
     call decomp_init(8, n, 8, 1, 1)
     call grid_init()
+    yc = yc + 1._rp; yf = yf + 1._rp   ! test functions are written for y in [0, 2]
     allocate(f(jlo:jhi), g(jlo:jhi))
     ! --- Lyu: f = sin(k0 y)+y^2, Dirichlet values at both walls
     f = 0

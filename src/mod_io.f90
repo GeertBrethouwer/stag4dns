@@ -1,11 +1,16 @@
 !-----------------------------------------------------------------------
-! stag4dns -- parallel binary I/O (MPI-IO).  Each field is stored as a
-! global Fortran-ordered array (nx, ny, nz) of real64, no header:
-!   u : x-faces i,   y-centres j,       z-centres k
-!   v : x-centres i, y-faces j (top face of cell j; v(ny)=0), z-centres k
-!   w : x-centres,   y-centres,         z-faces k
-!   p : cell centres
-! A small text file <prefix>.hdr holds step, time and grid sizes.
+! stag4dns -- restart files as in HiCHAN: <base>.bin + <base>.hdr
+!
+! <base>.bin : the fields u, v, w, p, s_1 .. s_nscal one after the other,
+!              each a global Fortran-ordered real64 array (nx, ny-1, nz)
+!              (ny-1 = number of cells; staggered positions:
+!               u x-faces, v y-faces j = 1..ny-1 (top face of cell j; the
+!               last one is the top wall, v = 0), w z-faces, p, s centres)
+! <base>.hdr : text: a comment line and
+!              nx ny nz nscal lx lz time istep dt grid_type grid_alpha
+!              (ny = points incl. the walls, as in the input)
+! Parallel MPI-IO with subarray views; written to <base>.bin.tmp and
+! renamed afterwards, so that a restart file is never left half written.
 !-----------------------------------------------------------------------
 module mod_io
   use mpi
@@ -13,75 +18,93 @@ module mod_io
   use mod_decomp
   implicit none
   private
-  public :: write_field, read_field, write_header, read_header
+  public :: restart_write, restart_read, make_dir
 contains
-  subroutine field_io(fname, a, mode)
-    character(len=*), intent(in) :: fname
+  subroutine make_dir(dname)
+    character(len=*), intent(in) :: dname
+    integer :: ierr
+    if (myid == 0) call execute_command_line('mkdir -p '//trim(dname))
+    call MPI_Barrier(MPI_COMM_WORLD, ierr)
+  end subroutine make_dir
+  !
+  subroutine field_io(fh, k, a, mode)
+    integer, intent(in) :: fh, k
     real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     character(len=1), intent(in) :: mode
     real(rp), allocatable :: buf(:,:,:)
-    integer :: fh, ftype, ierr, amode
+    integer :: ftype, ierr
     integer(kind=MPI_OFFSET_KIND) :: disp
     allocate(buf(nxl, ny, nzl))
     call MPI_Type_create_subarray(3, [nx, ny, nz], [nxl, ny, nzl], [ioff, 0, koff], &
                                   MPI_ORDER_FORTRAN, MPI_DOUBLE_PRECISION, ftype, ierr)
     call MPI_Type_commit(ftype, ierr)
-    disp = 0
+    disp = int(k, MPI_OFFSET_KIND)*int(nx, MPI_OFFSET_KIND)*int(ny, MPI_OFFSET_KIND)*int(nz, MPI_OFFSET_KIND)*8
+    call MPI_File_set_view(fh, disp, MPI_DOUBLE_PRECISION, ftype, 'native', MPI_INFO_NULL, ierr)
     if (mode == 'w') then
       !$acc update self(a)
       buf(:,:,:) = a(1:nxl, 1:ny, 1:nzl)
-      amode = ior(MPI_MODE_CREATE, MPI_MODE_WRONLY)
-      call MPI_File_open(comm_cart, fname, amode, MPI_INFO_NULL, fh, ierr)
-      if (ierr /= MPI_SUCCESS) call abort_run('cannot open '//trim(fname)//' for writing')
-      call MPI_File_set_size(fh, 0_MPI_OFFSET_KIND, ierr)
-      call MPI_File_set_view(fh, disp, MPI_DOUBLE_PRECISION, ftype, 'native', MPI_INFO_NULL, ierr)
       call MPI_File_write_all(fh, buf, nxl*ny*nzl, MPI_DOUBLE_PRECISION, MPI_STATUS_IGNORE, ierr)
     else
-      call MPI_File_open(comm_cart, fname, MPI_MODE_RDONLY, MPI_INFO_NULL, fh, ierr)
-      if (ierr /= MPI_SUCCESS) call abort_run('cannot open '//trim(fname)//' for reading')
-      call MPI_File_set_view(fh, disp, MPI_DOUBLE_PRECISION, ftype, 'native', MPI_INFO_NULL, ierr)
       call MPI_File_read_all(fh, buf, nxl*ny*nzl, MPI_DOUBLE_PRECISION, MPI_STATUS_IGNORE, ierr)
       a(1:nxl, 1:ny, 1:nzl) = buf(:,:,:)
       !$acc update device(a)
     end if
-    call MPI_File_close(fh, ierr)
     call MPI_Type_free(ftype, ierr)
     deallocate(buf)
   end subroutine field_io
   !
-  subroutine write_field(fname, a)
-    character(len=*), intent(in) :: fname
-    real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    call field_io(fname, a, 'w')
-  end subroutine write_field
-  !
-  subroutine read_field(fname, a)
-    character(len=*), intent(in) :: fname
-    real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    call field_io(fname, a, 'r')
-  end subroutine read_field
-  !
-  subroutine write_header(fname, istep, time)
-    character(len=*), intent(in) :: fname
-    integer,  intent(in) :: istep
-    real(rp), intent(in) :: time
-    integer :: iu
+  subroutine restart_write(base, time, istep, dt, u, v, w, p, sc, nscal, lx, lz, grid_type, grid_alpha)
+    character(len=*), intent(in) :: base, grid_type
+    real(rp), intent(in) :: time, dt, lx, lz, grid_alpha
+    integer,  intent(in) :: istep, nscal
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, p
+    real(rp), intent(inout) :: sc(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng, *)
+    integer :: fh, ierr, n, iu
+    call MPI_File_open(comm_cart, trim(base)//'.bin.tmp', ior(MPI_MODE_CREATE, MPI_MODE_WRONLY), &
+                       MPI_INFO_NULL, fh, ierr)
+    if (ierr /= MPI_SUCCESS) call abort_run('cannot open '//trim(base)//'.bin.tmp for writing')
+    call MPI_File_set_size(fh, 0_MPI_OFFSET_KIND, ierr)
+    call field_io(fh, 0, u, 'w'); call field_io(fh, 1, v, 'w')
+    call field_io(fh, 2, w, 'w'); call field_io(fh, 3, p, 'w')
+    do n = 1, nscal
+      call field_io(fh, 3+n, sc(:,:,:,n), 'w')
+    end do
+    call MPI_File_close(fh, ierr)
     if (myid == 0) then
-      open(newunit=iu, file=fname, status='replace', action='write')
-      write(iu,*) istep, time, nx, ny, nz
+      open(newunit=iu, file=trim(base)//'.hdr.tmp', status='replace', action='write')
+      write(iu,'(a)') '# stag4dns restart: nx ny nz nscal lx lz time istep dt grid_type grid_alpha'
+      write(iu,*) nx, ny+1, nz, nscal, lx, lz, time, istep, dt, ' ', trim(grid_type), grid_alpha
       close(iu)
+      call execute_command_line('mv -f '//trim(base)//'.bin.tmp '//trim(base)//'.bin && mv -f '// &
+                                trim(base)//'.hdr.tmp '//trim(base)//'.hdr')
     end if
-  end subroutine write_header
+    call MPI_Barrier(MPI_COMM_WORLD, ierr)
+  end subroutine restart_write
   !
-  subroutine read_header(fname, istep, time)
-    character(len=*), intent(in) :: fname
-    integer,  intent(out) :: istep
-    real(rp), intent(out) :: time
-    integer :: iu, nx_, ny_, nz_, ios
-    open(newunit=iu, file=fname, status='old', action='read', iostat=ios)
-    if (ios /= 0) call abort_run('cannot open restart header '//trim(fname))
-    read(iu,*) istep, time, nx_, ny_, nz_
+  ! reads <base>.hdr/.bin; scalars that are not in the file (nscal_file < nscal) are left unchanged
+  subroutine restart_read(base, time, istep, dt, u, v, w, p, sc, nscal, nscal_file)
+    character(len=*), intent(in) :: base
+    real(rp), intent(out) :: time, dt
+    integer,  intent(out) :: istep, nscal_file
+    integer,  intent(in)  :: nscal
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, p
+    real(rp), intent(inout) :: sc(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng, *)
+    integer :: fh, ierr, n, iu, ios, nx_, ny_, nz_
+    character(len=256) :: line
+    open(newunit=iu, file=trim(base)//'.hdr', status='old', action='read', iostat=ios)
+    if (ios /= 0) call abort_run('cannot open restart header '//trim(base)//'.hdr')
+    read(iu,'(a)') line
+    read(iu,*,iostat=ios) nx_, ny_, nz_, nscal_file, line, line, time, istep, dt
     close(iu)
-    if (nx_ /= nx .or. ny_ /= ny .or. nz_ /= nz) call abort_run('restart grid size mismatch')
-  end subroutine read_header
+    if (ios /= 0) call abort_run('cannot read restart header '//trim(base)//'.hdr')
+    if (nx_ /= nx .or. ny_ /= ny+1 .or. nz_ /= nz) call abort_run('restart file: grid size differs from input')
+    call MPI_File_open(comm_cart, trim(base)//'.bin', MPI_MODE_RDONLY, MPI_INFO_NULL, fh, ierr)
+    if (ierr /= MPI_SUCCESS) call abort_run('cannot open '//trim(base)//'.bin')
+    call field_io(fh, 0, u, 'r'); call field_io(fh, 1, v, 'r')
+    call field_io(fh, 2, w, 'r'); call field_io(fh, 3, p, 'r')
+    do n = 1, min(nscal, nscal_file)
+      call field_io(fh, 3+n, sc(:,:,:,n), 'r')
+    end do
+    call MPI_File_close(fh, ierr)
+  end subroutine restart_read
 end module mod_io

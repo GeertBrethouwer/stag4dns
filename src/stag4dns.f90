@@ -1,261 +1,258 @@
 !-----------------------------------------------------------------------
 !  stag4dns -- DNS of incompressible wall-bounded flow (channel/Couette)
+!              with scalars (passive or active, Boussinesq)
 !
 !  * 4th-order kinetic-energy-preserving staggered finite differences
 !    (Morinishi et al. 1998) in x, z (uniform, periodic) and in y
-!    (tanh-stretched, mapped/Jacobian form, no-slip walls)
+!    (stretched, mapped/Jacobian form, no-slip walls at y = -1, +1)
 !  * exact projection: direct FFT (x,z) + banded (y) Poisson solver
-!  * low-storage 3-stage RK3 (Wray), adaptive time step; wall-normal
-!    diffusion explicit or Crank-Nicolson (incremental projection)
-!  * constant flow rate or constant pressure gradient forcing
-!  * optional passive scalar (same 4th-order conservative discretisation)
+!  * low-storage RK3 (3 or 4 stages); wall-normal diffusion explicit or
+!    theta-method (velocity with incremental pressure correction)
+!  * input (input.nml) and output (data/log.dat, data/stats.dat) in the
+!    format of HiCHAN (github.com/GeertBrethouwer/hichan)
 !  * MPI 2D pencil decomposition, OpenACC offload, cuFFT/FFTW
 !-----------------------------------------------------------------------
 program stag4dns
   use mpi
   use mod_types
-  use mod_param
-  use mod_decomp, only: decomp_init, decomp_finalize, myid, nxl, nzl, ioff, koff, jlo, jhi, &
-                        halo_xz, abort_run, p1d => p1, p2d => p2, nproc
+  use mod_param, ny_pts => ny
+  use mod_decomp, only: decomp_init, decomp_finalize, myid, nxl, nzl, ioff, koff, jlo, jhi, ny, &
+                        halo_xz, abort_run, p1d => p1, p2d => p2, nproc, comm_cart
   use mod_grid
   use mod_poisson
   use mod_rhs
   use mod_implicit
   use mod_scalar
   use mod_diag
+  use mod_stats
   use mod_io
   use mod_timer
   implicit none
-  real(rp), allocatable, dimension(:,:,:) :: u, v, w, p, ru, rv, rw, ruo, rvo, rwo, py
-  real(rp), allocatable :: prof(:,:), pstat(:,:)
-  real(rp), allocatable, dimension(:,:,:) :: sc, rs, rso      ! passive scalar
-  real(rp), allocatable :: profs(:,:), sstat(:,:)
-  real(rp) :: time, dt, dt_conv, dt_visc, ub, e, ep, dmax, fx, dpdx_eff, alpha, tau_w, retau
-  real(rp) :: dudy_b, dudy_t, wt0, wt1, yvis, cvis, csc, sbulk, svar, dsdy_b, dsdy_t, nu_max
-  real(rp), parameter :: gam(3) = [8._rp/15, 5._rp/12, 3._rp/4], zet(3) = [0._rp, -17._rp/60, -5._rp/12]
-  integer :: istep, istep0, s, ierr, ilog, ilogs, nstat_samples
-  logical :: done, sc_found
+  real(rp), allocatable, dimension(:,:,:)   :: u, v, w, p, ru, rv, rw, ruo, rvo, rwo, py
+  real(rp), allocatable, dimension(:,:,:,:) :: sc, rs, rso          ! scalars (.., n)
+  real(rp), allocatable :: lys(:,:,:), lysbc(:,:,:), lam_s(:)      ! per-scalar y-diffusion tables
+  real(rp), allocatable :: prof(:,:)
+  real(rp) :: time, dtc, ub, ekin, em, divm, fx, dpdx_app, beta, tauw, retau
+  real(rp) :: gb, gt, wt0, wt1, yvis, cexp, ctot, cimp, tstep0, tlast_stat
+  real(rp) :: sgb(nscal_max), sgt(nscal_max)
+  integer  :: istep, istep0, s, n, ierr, ilog, itim, nsf, nst
+  integer(i8) :: last_k
+  logical  :: done, stop_wall
   !
   call MPI_Init(ierr)
-  call read_input('input.nml')
-  timers_on = timers
-  call decomp_init(nx, ny, nz, p1, p2)
+  call MPI_Comm_rank(MPI_COMM_WORLD, n, ierr)
+  call read_input(n)
+  timers_on = timing; timers_sync = timing_sync
+  call decomp_init(nx, ny_pts-1, nz, pdims(1), pdims(2))
   call grid_init()
   call poisson_init()
+  nst = rk_stages
   !
   allocate(u  (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), v  (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
            w  (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), p  (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
            ru (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), rv (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
            rw (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), ruo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
            rvo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), rwo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
-           py(nxl, ny, nzl), prof(ny, nprof), pstat(ny, nprof))
+           py(nxl, ny, nzl), prof(ny, nprof))
+  allocate(sc (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng, max(nscal,1)), &
+           rs (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng, max(nscal,1)), &
+           rso(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng, max(nscal,1)), &
+           lys(-nbmax:nbmax, 1:ny, max(nscal,1)), lysbc(2, 1:ny, max(nscal,1)), lam_s(max(nscal,1)))
   u = 0; v = 0; w = 0; p = 0; ru = 0; rv = 0; rw = 0; ruo = 0; rvo = 0; rwo = 0; py = 0
-  pstat = 0; nstat_samples = 0
-  !$acc enter data copyin(u, v, w, p, ru, rv, rw, ruo, rvo, rwo, py)
-  if (scalar) then
-    allocate(sc (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), rs(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
-             rso(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), profs(ny, nprof_s), sstat(ny, nprof_s))
-    sc = 0; rs = 0; rso = 0; sstat = 0
-    !$acc enter data copyin(sc, rs, rso)
-  end if
+  sc = 0; rs = 0; rso = 0; lys = 0; lysbc = 0; lam_s = 0
+  do n = 1, nscal
+    call build_scalar_op(sbc_bot(n), sbc_top(n), lys(:,:,n), lysbc(:,:,n))
+    lam_s(n) = maxval(sum(abs(lys(:,:,n)), dim=1))
+  end do
+  !$acc enter data copyin(u, v, w, p, ru, rv, rw, ruo, rvo, rwo, py, sc, rs, rso, lys, lysbc)
   !
   if (myid == 0) then
-    write(*,'(a)')         ' stag4dns: 4th-order energy-conserving DNS solver'
-    write(*,'(a,3i7)')     '   grid nx,ny,nz      : ', nx, ny, nz
-    write(*,'(a,2i6,a,i6)')'   process grid p1,p2 : ', p1d, p2d, '   ranks:', nproc
-    write(*,'(a,3es12.4)') '   domain lx,ly,lz    : ', lx, ly, lz
-    write(*,'(a,2es12.4)') '   dy_min, dy_max     : ', minval(hf(0:ny)), maxval(hf(0:ny))
-    write(*,'(a,es12.4)')  '   viscosity          : ', visc
-    write(*,'(a,2i3)')     '   Poisson band kl,ku : ', kl_p, ku_p
-    write(*,'(a,l2)')      '   implicit y-viscous : ', implicit_y
-    if (scalar) write(*,'(a,es12.4,a,f9.4,a,2es11.3,a,es11.3)') '   scalar: kappa =', kappa, '  Pr =', visc/kappa, &
-         '  walls:', sc_bot, sc_top, '  source:', sc_source
+    write(*,'(a,2i6,a,i6)') '  process grid p1, p2 : ', p1d, p2d, '   ranks:', nproc
+    write(*,'(a,2es12.4)')  '  dy at the wall, centre: ', hf(0), hf(ny/2)
+    write(*,'(a,2i3)')      '  Poisson band kl, ku : ', kl_p, ku_p
   end if
+  call make_dir(data_dir)
+  call stats_init(nscal)
   !
   ! ---------------------------------------------------------------- initial field
-  time = 0; istep0 = 0
-  if (restart) then
-    call read_header('restart.hdr', istep0, time)
-    call read_field('restart_u.bin', u); call read_field('restart_v.bin', v)
-    call read_field('restart_w.bin', w); call read_field('restart_p.bin', p)
-    if (scalar) then
-      inquire(file='restart_s.bin', exist=sc_found)
-      if (sc_found) then
-        call read_field('restart_s.bin', sc)
-      else                       ! start a scalar on an existing velocity field
-        if (myid == 0) write(*,'(a)') ' restart_s.bin not found: scalar initialised from sc_init'
-        call init_scalar()
-        !$acc update device(sc)
-      end if
+  time = 0; istep0 = 0; dtc = dt
+  if (trim(init_type) == 'restart') then
+    call restart_read(restart_file, time, istep0, dtc, u, v, w, p, sc, nscal, nsf)
+    if (myid == 0) write(*,'(a,a,a,i0,a,es14.6)') ' restart from ', trim(restart_file), ', step ', istep0, &
+                                                  ', time ', time
+    if (reset_time) then
+      time = 0; istep0 = 0
     end if
-    if (myid == 0) write(*,'(a,i9,a,es14.6)') ' restarted from step ', istep0, '  time ', time
+    if (fixed_dt) dtc = dt
+    do n = nsf+1, nscal
+      if (myid == 0) write(*,'(a,i0,a)') ' scalar ', n, ' not in the restart file: initialised from sinit'
+      call init_scalar(n)
+    end do
+    if (stats_restart .and. .not. reset_time) call stats_state_read(restart_file)
+    ! a field from another code (e.g. rsconv h2s) is not discretely divergence-free with the operators of
+    ! stag4dns: project it once (p = 0 then; the pressure of a stag4dns restart file is kept otherwise)
+    call update_bcs(u, v, w, uwall_bot, uwall_top)
+    call divergence(u, v, w, dvt, dx, dz, 1._rp, py)
+    divm = max_divergence(py)
+    if (divm > 1.e-8_rp) then
+      if (myid == 0) write(*,'(a,es10.3,a)') ' restart field: max|div| = ', divm, ' -> projected, p = 0'
+      call project(1._rp)
+      !$acc kernels default(present)
+      p(:,:,:) = 0._rp
+      !$acc end kernels
+    end if
   else
-    call init_fields()
-    !$acc update device(u, v, w)
-    ! make the initial field discretely divergence free
+    call init_velocity()
     call update_bcs(u, v, w, uwall_bot, uwall_top)
     call project(1._rp)
     !$acc kernels default(present)
     p(:,:,:) = 0._rp
     !$acc end kernels
-    if (scalar) then
-      call init_scalar()
-      !$acc update device(sc)
-    end if
+    do n = 1, nscal
+      call init_scalar(n)
+    end do
   end if
   call update_bcs(u, v, w, uwall_bot, uwall_top)
-  if (scalar) call update_bcs_s(sc, sc_bot, sc_top)
-  fx = 0
-  if (trim(forcing) == 'cpg') fx = bforce
-  yvis = 1._rp
-  if (implicit_y) yvis = 0._rp
+  do n = 1, nscal
+    call update_bcs_s(sc(:,:,:,n), sbc_bot(n), sbc_top(n), sval_bot(n), sval_top(n), yc)
+  end do
+  fx = 0; if (forcing == 'cpg') fx = dpdx
+  dpdx_app = fx
+  yvis = merge(0._rp, 1._rp, visc_theta > 0._rp)
   !
   if (myid == 0) then
-    open(newunit=ilog, file='log.out', status='replace', action='write')
-    write(ilog,'(a)') '# step  time  dt  u_bulk  -dp/dx  Re_tau  max|div|  E_kin  E_pert'
-    if (scalar) then
-      open(newunit=ilogs, file='log_scalar.out', status='replace', action='write')
-      write(ilogs,'(a)') '# step  time  <theta>(volume)  dtheta/dy(bottom)  dtheta/dy(top)  0.5<theta''^2>'
+    open(newunit=ilog, file=trim(data_dir)//'/log.dat', position='append', action='write')
+    write(ilog,'(a)', advance='no') '#    step          time            dt         ubulk  dpdx_applied'// &
+                                    '         tau_w        Re_tau     div_max          Ekin        E_mode'
+    do n = 1, nscal
+      write(ilog,'(a,i0,a,i0,a)', advance='no') '      dS', n, 'dy_b      dS', n, 'dy_t'
+    end do
+    write(ilog,*)
+    if (timing) then
+      open(newunit=itim, file=trim(data_dir)//'/timing_steps.dat', position='append', action='write')
+      write(itim,'(a)') '#    step          time            dt    t_step_max    t_step_min   t_step_mean'
     end if
   end if
+  istep = istep0
+  call log_line()
   !
   ! ---------------------------------------------------------------- time loop
-  dt = dt_fixed
-  dpdx_eff = fx
   wt0 = MPI_Wtime()
+  tlast_stat = time
+  last_k = -1
   done = .false.
-  istep = istep0
   do while (.not. done)
     istep = istep + 1
+    tstep0 = MPI_Wtime()
     call tic('step')
-    if (dt_fixed <= 0) then
-      call tic('dt')
-      nu_max = visc
-      if (scalar) nu_max = max(visc, kappa)
-      call compute_dt(u, v, w, hc, hf, dx, dz, nu_max, lam_y_max, cfl, implicit_y, dt_conv, dt_visc)
-      dt = min(dt_conv, dt_visc)
-      call toc('dt')
-    end if
-    do s = 1, 3
+    if (.not. fixed_dt) call new_dt()
+    do s = 1, nst
+      beta = rk_gam(s) + rk_zet(s)
       call tic('rhs')
       call momentum_rhs(u, v, w, ru, rv, rw, hc, hf, lyu, lyu_bc, lyv, dx, dz, visc, fx, &
                         uwall_bot, uwall_top, yvis)
+      do n = 1, nscal
+        if (ri(n) /= 0._rp) call add_buoyancy(ru, rv, rw, sc(:,:,:,n), -ri(n)*gvec)
+      end do
       call toc('rhs')
-      alpha = gam(s) + zet(s)
-      ! scalar: advanced with the velocity of the same substage (before it is updated)
-      if (scalar) then
-        call tic('scalar')
-        call scalar_rhs(u, v, w, sc, rs, hc, lyu, lyu_bc, dx, dz, kappa, sc_source, sc_bot, sc_top, yvis)
-        if (implicit_y) then
-          csc = 0.5_rp*alpha*dt*kappa
-          call cn_rhs_s(sc, rs, rso, lyu, lyu_bc, gam(s)*dt, zet(s)*dt, csc, sc_bot, sc_top)
-          call helmholtz_y(sc, lyu, 1, ny, 1, ny, csc, band_wk)
+      ! scalars: advanced with the velocity of the same substage (before it is updated)
+      if (nscal > 0) call tic('scalars')
+      do n = 1, nscal
+        call scalar_rhs(u, v, w, sc(:,:,:,n), rs(:,:,:,n), hc, lys(:,:,n), lysbc(:,:,n), dx, dz, diff(n), &
+                        ssrc_const(n), ssrc_u(n)/ubulk, sval_bot(n), sval_top(n), &
+                        merge(0._rp, 1._rp, scal_theta(n) > 0._rp))
+        if (scal_theta(n) > 0._rp) then
+          ctot = beta*dtc*diff(n)
+          call theta_rhs_s(sc(:,:,:,n), rs(:,:,:,n), rso(:,:,:,n), lys(:,:,n), lysbc(:,:,n), rk_gam(s)*dtc, &
+                           rk_zet(s)*dtc, (1._rp-scal_theta(n))*ctot, ctot, sval_bot(n), sval_top(n))
+          call helmholtz_y(sc(:,:,:,n), lys(:,:,n), 1, ny, 1, ny, scal_theta(n)*ctot, band_wk)
         else
-          call rk_update_s(gam(s), zet(s))
+          call rk_update_s(n, rk_gam(s), rk_zet(s))
         end if
-        call update_bcs_s(sc, sc_bot, sc_top)
-        call toc('scalar')
-      end if
+        call update_bcs_s(sc(:,:,:,n), sbc_bot(n), sbc_top(n), sval_bot(n), sval_top(n), yc)
+      end do
+      if (nscal > 0) call toc('scalars')
       call tic('rk_update')
-      if (implicit_y) then
-        cvis = 0.5_rp*alpha*dt*visc
-        call cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, gam(s)*dt, zet(s)*dt, cvis, &
-                    uwall_bot, uwall_top)
+      if (visc_theta > 0._rp) then
+        ctot = beta*dtc*visc; cexp = (1._rp-visc_theta)*ctot; cimp = visc_theta*ctot
+        call cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, rk_gam(s)*dtc, rk_zet(s)*dtc, &
+                    cexp, ctot, uwall_bot, uwall_top)
         call toc('rk_update')
         ! incremental pressure correction: old pressure gradient in the predictor
         call tic('implicit_y')
-        call correct_vel(u, v, w, p, gpt, dx, dz, alpha*dt)
-        call helmholtz_y(u, lyu, 1,  ny, 1, ny,   cvis, band_wk)
-        call helmholtz_y(w, lyu, 1,  ny, 1, ny,   cvis, band_wk)
-        call helmholtz_y(v, lyv, 0,  ny, 1, ny-1, cvis, band_wk)
+        call correct_vel(u, v, w, p, gpt, dx, dz, beta*dtc)
+        call helmholtz_y(u, lyu, 1, ny, 1, ny,   cimp, band_wk)
+        call helmholtz_y(w, lyu, 1, ny, 1, ny,   cimp, band_wk)
+        call helmholtz_y(v, lyv, 0, ny, 1, ny-1, cimp, band_wk)
         call toc('implicit_y')
       else
-        call rk_update(gam(s), zet(s))
+        call rk_update(rk_gam(s), rk_zet(s))
         call toc('rk_update')
       end if
       call update_bcs(u, v, w, uwall_bot, uwall_top)
       call tic('projection')
-      if (implicit_y) then
-        call project_incremental(alpha*dt)
+      if (visc_theta > 0._rp) then
+        call project_incremental(beta*dtc)
       else
-        call project(alpha*dt)
+        call project(beta*dtc)
       end if
       call toc('projection')
-      if (trim(forcing) == 'cfr') then
+      if (forcing == 'cfr') then
         call tic('cfr_forcing')
         ub = bulk_velocity(u, hc)
         call shift_u(ubulk - ub)
-        dpdx_eff = (ubulk - ub)/(alpha*dt)
+        dpdx_app = (ubulk - ub)/(beta*dtc)
         call toc('cfr_forcing')
       end if
       call update_bcs(u, v, w, uwall_bot, uwall_top)
     end do
     call toc('step')
-    time = time + dt
-    done = (istep - istep0 >= nsteps) .or. (time >= tend)
+    time = time + dtc
+    ! stop: number of steps, tmax or wall-clock limit
+    stop_wall = .false.
+    if (myid == 0) stop_wall = (MPI_Wtime() - wt0 > wall_time_max)
+    call MPI_Bcast(stop_wall, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+    if (stop_wall .and. myid == 0) write(*,'(a)') ' stag4dns: wall-clock limit reached'
+    done = (istep - istep0 >= nstep) .or. (time >= tmax - 1.e-10_rp*max(1._rp, abs(tmax))) .or. stop_wall
     !
-    if (mod(istep, nlog) == 0 .or. done) then
-      call tic('diagnostics')
-      ub = bulk_velocity(u, hc)
-      e  = kinetic_energy(u, v, w, hc, hf)
-      call divergence(u, v, w, dvt, dx, dz, 1._rp, py)
-      dmax = max_divergence(py)
-      call plane_profiles(u, v, w, prof)
-      call wall_shear(prof, dudy_b, dudy_t)
-      ep = perturbation_energy(u, v, w, hc, hf, prof)
-      tau_w = 0.5_rp*visc*(abs(dudy_b) + abs(dudy_t))
-      retau = sqrt(tau_w)*0.5_rp*ly/visc
-      if (myid == 0) then
-        write(ilog,'(i9,8es15.7)') istep, time, dt, ub, dpdx_eff, retau, dmax, e, ep
-        flush(ilog)
-        write(*,'(a,i8,a,es11.4,a,es10.3,a,f9.5,a,f9.3,a,es9.2,a,es11.4)') ' step', istep, ' t=', time, &
-             ' dt=', dt, ' ub=', ub, ' Re_tau=', retau, ' div=', dmax, ' E=', e
+    if (mod(istep, max(iout_log,1)) == 0 .or. done) call log_line()
+    call tic('statistics')
+    if (iout_stats > 0 .and. time >= tstats_start) then
+      if (mod(istep, iout_stats) == 0) then
+        call stats_accumulate(u, v, w, p, sc, time - max(tlast_stat, tstats_start))
+        tlast_stat = time
       end if
-      if (e /= e .or. e > 1.e10_rp) call abort_run('simulation diverged')
-      if (scalar) then
-        call scalar_profiles(u, v, w, sc, profs)
-        svar = scalar_variance(sc, hc, profs)
-        sbulk = sum(hc(1:ny)*profs(:,1))/sum(hc(1:ny))
-        call wall_grad(profs(:,1), sc_bot, sc_top, dsdy_b, dsdy_t)
-        if (myid == 0) then
-          write(ilogs,'(i9,5es16.8)') istep, time, sbulk, dsdy_b, dsdy_t, svar
-          flush(ilogs)
-        end if
-        if (svar /= svar) call abort_run('scalar diverged')
+    else
+      tlast_stat = time
+    end if
+    if (iout_save_stats > 0) then
+      if (mod(istep, iout_save_stats) == 0 .or. done) &
+        call stats_write(trim(data_dir)//'/stats.dat', time, uwall_bot, uwall_top, sbc_bot, sbc_top, sval_bot, sval_top)
+    end if
+    call toc('statistics')
+    call tic('io')
+    if (iout_restart > 0) then
+      if (mod(istep, iout_restart) == 0 .or. done) then
+        call restart_write(trim(data_dir)//'/restart', time, istep, dtc, u, v, w, p, sc, nscal, lx, lz, &
+                           grid_type, grid_alpha)
+        call stats_state_write(trim(data_dir)//'/restart')
       end if
-      call toc('diagnostics')
     end if
-    if (mod(istep, nstat) == 0 .and. time >= tstat_start) then
-      call tic('statistics')
-      call plane_profiles(u, v, w, prof)
-      pstat = pstat + prof; nstat_samples = nstat_samples + 1
-      if (scalar) then
-        call scalar_profiles(u, v, w, sc, profs)
-        sstat = sstat + profs
-      end if
-      call toc('statistics')
-    end if
-    if (mod(istep, nrestart) == 0 .or. done) then
-      call tic('io')
-      call write_restart()
-      call toc('io')
-    end if
+    if (sample_due()) call write_sample()
+    call toc('io')
+    if (timing) call timing_step()
   end do
   wt1 = MPI_Wtime()
   if (myid == 0) then
-    write(*,'(a,es12.4,a)') ' wall time per step: ', (wt1-wt0)/max(istep-istep0,1), ' s'
-    write(*,'(a,es12.4,a)') ' wall time per step per grid point: ', &
+    write(*,'(a,es12.4,a)') ' wall-clock time per time step: ', (wt1-wt0)/max(istep-istep0,1), ' s'
+    write(*,'(a,es12.4,a)') ' wall-clock time per time step and grid point: ', &
          (wt1-wt0)/max(istep-istep0,1)/(real(nx,rp)*ny*nz), ' s'
     close(ilog)
-    if (scalar) close(ilogs)
+    if (timing) close(itim)
   end if
-  if (nstat_samples > 0) call write_stats()
-  call timer_report(istep-istep0, MPI_COMM_WORLD)
+  if (timing) call timer_report(istep-istep0, MPI_COMM_WORLD, trim(data_dir)//'/timing_report.txt')
   !
-  !$acc exit data delete(u, v, w, p, ru, rv, rw, ruo, rvo, rwo, py)
-  if (scalar) then
-    !$acc exit data delete(sc, rs, rso)
-  end if
+  !$acc exit data delete(u, v, w, p, ru, rv, rw, ruo, rvo, rwo, py, sc, rs, rso, lys, lysbc)
   call poisson_finalize()
   call grid_finalize()
   call decomp_finalize()
@@ -263,12 +260,38 @@ program stag4dns
   !
 contains
   !
+  ! adaptive time step: dt grows by at most dt_growth, bounded by dt_max and the stability limits
+  !   advection     cfl      >= |lambda dt| (imaginary axis; RK3 sqrt(3), 4 stages sqrt(8))
+  !   diffusion     cfl_visc >= |lambda dt| (real axis; 2.51 / 2.79), wall-normal part only if theta < 1/2
+  !   buoyancy      cfl      >= N dt, N^2 = sum |ri grad s|
+  subroutine new_dt()
+    real(rp) :: lim, lxz, rate, nb2
+    call tic('dt')
+    lim = huge(1._rp)
+    rate = conv_rate(u, v, w, hc, dx, dz)
+    if (rate > 0._rp) lim = cfl/(kconv*rate)
+    lxz = (-l0 + 2*(l1 - l2 + l3))*(1/dx**2 + 1/dz**2)
+    lim = min(lim, cfl_visc/(visc*(lxz + merge(lam_y_max, 0._rp, visc_theta < 0.5_rp))))
+    nb2 = 0._rp
+    do n = 1, nscal
+      lim = min(lim, cfl_visc/(diff(n)*(lxz + merge(lam_s(n), 0._rp, scal_theta(n) < 0.5_rp))))
+      if (ri(n) /= 0._rp) nb2 = nb2 + abs(ri(n))*grad_max(sc(:,:,:,n), hf, dx, dz)
+    end do
+    if (nb2 > 0._rp) lim = min(lim, cfl/sqrt(nb2))
+    if (istep == istep0 + 1) then
+      dtc = min(dtc, dt_max, lim)            ! first step: dt from the input (or the restart file)
+    else
+      dtc = min(dtc*dt_growth, dt_max, lim)
+    end if
+    call toc('dt')
+  end subroutine new_dt
+  !
   subroutine rk_update(g, z)
     real(rp), intent(in) :: g, z
     integer :: i, j, k, nxl_, nzl_, ny_
     real(rp) :: gdt, zdt
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    gdt = g*dt; zdt = z*dt
+    gdt = g*dtc; zdt = z*dtc
     !$acc parallel loop collapse(3) default(present)
     do k = 1, nzl_
       do j = 1, ny_
@@ -286,78 +309,23 @@ contains
     end do
   end subroutine rk_update
   !
-  subroutine rk_update_s(g, z)
+  subroutine rk_update_s(m, g, z)
+    integer,  intent(in) :: m
     real(rp), intent(in) :: g, z
     integer :: i, j, k, nxl_, nzl_, ny_
     real(rp) :: gdt, zdt
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    gdt = g*dt; zdt = z*dt
+    gdt = g*dtc; zdt = z*dtc
     !$acc parallel loop collapse(3) default(present)
     do k = 1, nzl_
       do j = 1, ny_
         do i = 1, nxl_
-          sc(i,j,k) = sc(i,j,k) + gdt*rs(i,j,k) + zdt*rso(i,j,k)
-          rso(i,j,k) = rs(i,j,k)
+          sc(i,j,k,m) = sc(i,j,k,m) + gdt*rs(i,j,k,m) + zdt*rso(i,j,k,m)
+          rso(i,j,k,m) = rs(i,j,k,m)
         end do
       end do
     end do
   end subroutine rk_update_s
-  !
-  ! wall-normal gradient of a mean profile at both walls (4th-order one-sided)
-  subroutine wall_grad(pr, vb, vt, db, dt_)
-    real(rp), intent(in)  :: pr(ny), vb, vt
-    real(rp), intent(out) :: db, dt_
-    integer :: n
-    db  = gw_bot(0)*vb
-    dt_ = gw_top(0)*vt
-    do n = 1, nbmax
-      db  = db  + gw_bot(n)*pr(n)
-      dt_ = dt_ + gw_top(n)*pr(ny+1-n)
-    end do
-  end subroutine wall_grad
-  !
-  ! initial scalar: 'linear' between the wall values, 'zero', or 'mode':
-  ! sc_amp * Re[ that(y) exp(i alpha x) ] from scmode.dat (tools/os_scalar.py)
-  ! (+ sc_noise * random, vanishing at the walls)
-  subroutine init_scalar()
-    integer :: i, j, k, ig, kg, iu, n, ncoef, ios
-    real(rp) :: yb, alpha_m, cr, ci, x, xi
-    real(rp), allocatable :: c4(:,:)
-    complex(rp) :: th, dum
-    if (trim(sc_init) == 'mode') then
-      open(newunit=iu, file='scmode.dat', status='old', action='read', iostat=ios)
-      if (ios /= 0) call abort_run("sc_init='mode' needs scmode.dat (tools/os_scalar.py)")
-      read(iu,*) alpha_m, cr, ci, ncoef
-      allocate(c4(4,0:ncoef))
-      do n = 0, ncoef
-        read(iu,*) c4(:,n)
-      end do
-      close(iu)
-      if (myid == 0) write(*,'(a,f8.4,a,2f12.8)') ' scalar mode: alpha =', alpha_m, '  c =', cr, ci
-    end if
-    do k = 1, nzl
-      kg = koff + k
-      do j = 1, ny
-        yb = yc(j)/ly
-        do i = 1, nxl
-          ig = ioff + i
-          select case (trim(sc_init))
-          case ('linear')
-            sc(i,j,k) = sc_bot + (sc_top - sc_bot)*yb
-          case ('mode')
-            xi = yc(j)/(0.5_rp*ly) - 1._rp
-            x  = (ig-0.5_rp)*dx
-            call cheb_eval(xi, c4, ncoef, th, dum)
-            sc(i,j,k) = sc_bot + (sc_top - sc_bot)*yb + &
-                        sc_amp*real(th*cmplx(cos(alpha_m*x), sin(alpha_m*x), rp), rp)
-          case default
-            sc(i,j,k) = 0._rp
-          end select
-          sc(i,j,k) = sc(i,j,k) + sc_noise*4*yb*(1-yb)*rnd(ig, j, kg, 4)
-        end do
-      end do
-    end do
-  end subroutine init_scalar
   !
   ! solve Lap(phi) = div(u*)/fac, u = u* - fac*grad(phi); p <- phi
   subroutine project(fac)
@@ -382,7 +350,7 @@ contains
     call toc('proj:correct')
   end subroutine project
   !
-  ! incremental version: solve for phi = p(new) - p(old), u = u* - fac*grad(phi), p = p + phi
+  ! incremental version: phi = p(new) - p(old), u = u* - fac*grad(phi), p = p + phi
   ! (ru, no longer needed after cn_rhs, holds phi with halos)
   subroutine project_incremental(fac)
     real(rp), intent(in) :: fac
@@ -422,189 +390,286 @@ contains
     end do
   end subroutine shift_u
   !
-  subroutine wall_shear(pr, db, dt_)
-    real(rp), intent(in)  :: pr(ny, nprof)
+  ! wall-normal gradient of a mean profile (cell centres) at both walls from the wall values
+  subroutine wall_grad(pr, vb, vt, db, dt_)
+    real(rp), intent(in)  :: pr(ny), vb, vt
     real(rp), intent(out) :: db, dt_
-    integer :: n
-    db  = gw_bot(0)*uwall_bot
-    dt_ = gw_top(0)*uwall_top
-    do n = 1, nbmax
-      db  = db  + gw_bot(n)*pr(n, 1)
-      dt_ = dt_ + gw_top(n)*pr(ny+1-n, 1)
+    integer :: m
+    db  = gw_bot(0)*vb
+    dt_ = gw_top(0)*vt
+    do m = 1, nbmax
+      db  = db  + gw_bot(m)*pr(m)
+      dt_ = dt_ + gw_top(m)*pr(ny+1-m)
     end do
-  end subroutine wall_shear
+  end subroutine wall_grad
+  !
+  ! one line of log.dat (HiCHAN columns) and of stdout
+  subroutine log_line()
+    real(rp) :: sm(ny)
+    call tic('diagnostics')
+    call divergence(u, v, w, dvt, dx, dz, 1._rp, py)
+    divm = max_divergence(py)
+    ub = bulk_velocity(u, hc)
+    call plane_profiles(u, v, w, prof)
+    ekin = perturbation_energy(u, v, w, hc, hf, prof)
+    call wall_grad(prof(:,1), uwall_bot, uwall_top, gb, gt)
+    tauw = 0.5_rp*visc*(abs(gb) + abs(gt))
+    retau = sqrt(tauw)/visc
+    em = 0._rp
+    if (mode_log_kx >= 0) em = mode_energy(u, v, w, hc, hf, dx, dz, mode_log_kx, mode_log_kz)
+    do n = 1, nscal
+      call mean_profile(sc(:,:,:,n), sm)
+      call wall_grad(sm, sval_bot(n), sval_top(n), sgb(n), sgt(n))
+      if (sbc_bot(n) == 'N') sgb(n) = sval_bot(n)
+      if (sbc_top(n) == 'N') sgt(n) = sval_top(n)
+    end do
+    if (myid == 0) then
+      write(ilog,'(i9,6es14.6,es11.3,2es14.6)', advance='no') istep, time, dtc, ub, dpdx_app, tauw, retau, &
+                                                             divm, ekin, em
+      do n = 1, nscal
+        write(ilog,'(2es14.6)', advance='no') sgb(n), sgt(n)
+      end do
+      write(ilog,*)
+      flush(ilog)
+      write(*,'(a,i9,a,es12.5,a,es10.3,a,es12.5,a,es10.3,a,f9.3)') ' step ', istep, '  t = ', time, &
+           '  dt = ', dtc, '  dpdx = ', dpdx_app, '  div = ', divm, '  Re_tau = ', retau
+    end if
+    if (divm /= divm .or. divm > 1.e3_rp) then
+      if (myid == 0) write(*,'(a)') ' stag4dns: the simulation diverged (NaN or huge divergence)'
+      call MPI_Abort(MPI_COMM_WORLD, 2, ierr)
+    end if
+    call toc('diagnostics')
+  end subroutine log_line
+  !
+  ! wall-clock time of the step: max/min/mean over the ranks -> timing_steps.dat
+  subroutine timing_step()
+    real(rp) :: tl, tmx, tmn, tsm
+    tl = MPI_Wtime() - tstep0
+    call MPI_Reduce(tl, tmx, 1, MPI_DOUBLE_PRECISION, MPI_MAX, 0, MPI_COMM_WORLD, ierr)
+    call MPI_Reduce(tl, tmn, 1, MPI_DOUBLE_PRECISION, MPI_MIN, 0, MPI_COMM_WORLD, ierr)
+    call MPI_Reduce(tl, tsm, 1, MPI_DOUBLE_PRECISION, MPI_SUM, 0, MPI_COMM_WORLD, ierr)
+    if (myid == 0) write(itim,'(i9,5es14.6)') istep, time, dtc, tmx, tmn, tsm/nproc
+  end subroutine timing_step
+  !
+  logical function sample_due()
+    integer(i8) :: k
+    sample_due = .false.
+    if (time < tsamples_start - 1.e-12_rp) return
+    if (iout_samples > 0) sample_due = (mod(istep, iout_samples) == 0)
+    if (tout_samples > 0._rp) then
+      k = floor((time - tsamples_start)/tout_samples + 1.e-9_rp, i8)
+      if (k > last_k) then
+        last_k = k
+        sample_due = .true.
+      end if
+    end if
+  end function sample_due
+  !
+  subroutine write_sample()
+    character(len=16) :: ct
+    integer(i8) :: it
+    it = nint(time*1.e4_rp, i8)
+    write(ct,'(i6.6,a,i4.4)') it/10000, '.', mod(it, 10000_i8)
+    call make_dir(samples_dir)
+    call restart_write(trim(samples_dir)//'/restart_t'//trim(ct), time, istep, dtc, u, v, w, p, sc, nscal, &
+                       lx, lz, grid_type, grid_alpha)
+    call stats_state_write(trim(samples_dir)//'/restart_t'//trim(ct))
+    if (myid == 0) write(*,'(a,a,a,es13.6,a)') ' sample ', trim(samples_dir)//'/restart_t'//trim(ct), &
+                                               ' (t = ', time, ')'
+  end subroutine write_sample
+  !
+  !=================================================================== initial conditions
   !
   ! deterministic, decomposition-independent pseudo-random number in [-0.5,0.5]
-  pure function rnd(ig, j, kg, comp) result(r)
-    integer, intent(in) :: ig, j, kg, comp
+  pure function rnd(ig, j, kg, comp, seed) result(r)
+    integer, intent(in) :: ig, j, kg, comp, seed
     real(rp) :: r, t
-    t = sin(real(ig,rp)*12.9898_rp + real(j,rp)*78.233_rp + real(kg,rp)*37.719_rp + real(comp,rp)*4.581_rp)
-    t = t*43758.5453_rp
+    t = sin(real(ig,rp)*12.9898_rp + real(j,rp)*78.233_rp + real(kg,rp)*37.719_rp + &
+            real(comp,rp)*4.581_rp + real(seed,rp)*1.618_rp)*43758.5453_rp
     r = t - floor(t) - 0.5_rp
   end function rnd
   !
-  subroutine init_fields()
-    integer :: i, j, k, ig, kg
-    real(rp) :: eta, ybar, amp, scale
-    if (trim(init_type) == 'tswave') then
-      call init_tswave()
-      return
-    end if
-    select case (trim(init_type))
-    case ('poiseuille')
-      scale = ubulk
-    case ('couette')
-      scale = max(abs(uwall_top - uwall_bot), 1.e-12_rp)
-    case default
-      scale = 1._rp
-    end select
-    amp = noise*scale
+  ! random field (component comp) into a (1-ng..) array a: smooth in y and vanishing at the walls,
+  ! spectrally filtered in x and z (filter_xz: kind, ax, az, n1)
+  subroutine random_field(a, comp, seed, faces, kind, ax, az, n1)
+    real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    integer, intent(in) :: comp, seed, kind, ax, az, n1
+    logical, intent(in) :: faces
+    real(rp) :: col(0:ny+1), yy
+    integer :: i, j, k, it, jmax
+    jmax = merge(ny-1, ny, faces)
     do k = 1, nzl
-      kg = koff + k
-      do j = 1, ny
-        ybar = yc(j)/ly
-        do i = 1, nxl
-          ig = ioff + i
-          select case (trim(init_type))
-          case ('poiseuille')
-            u(i,j,k) = 6*ubulk*ybar*(1-ybar)
-          case ('couette')
-            u(i,j,k) = uwall_bot + (uwall_top-uwall_bot)*ybar
-          case default
-            u(i,j,k) = 0
-          end select
-          eta = 4*ybar*(1-ybar)
-          u(i,j,k) = u(i,j,k) + amp*eta*rnd(ig, j, kg, 1)
-          w(i,j,k) = amp*eta*rnd(ig, j, kg, 3)
-          if (j < ny) then
-            eta = 4*(yf(j)/ly)*(1-yf(j)/ly)
-            v(i,j,k) = amp*eta*rnd(ig, j, kg, 2)
-          end if
+      do i = 1, nxl
+        col = 0
+        do j = 1, jmax
+          col(j) = rnd(ioff+i, j, koff+k, comp, seed)
         end do
-      end do
-    end do
-    v(:, 0, :) = 0; v(:, ny, :) = 0
-  end subroutine init_fields
-  !
-  ! Tollmien-Schlichting wave: laminar Poiseuille flow with centre-line velocity 1
-  ! (half height ly/2) + ts_amp * Orr-Sommerfeld eigenmode from tools/os_tswave.py
-  subroutine init_tswave()
-    integer :: iu, n, ncoef, i, j, k, ig, ios
-    integer, parameter :: i0 = 1
-    real(rp) :: alpha_ts, cr, ci, x, xi, h
-    real(rp), allocatable :: c4(:,:)
-    complex(rp) :: vh, uh, ph
-    if (ts_amp == 0._rp) then      ! laminar Poiseuille base flow only (centre-line velocity 1)
-      do k = 1, nzl
+        do it = 1, 3                                    ! smoothing in y
+          col(1:jmax) = 0.25_rp*(col(0:jmax-1) + 2*col(1:jmax) + col(2:jmax+1))
+          col(0) = 0; col(jmax+1) = 0
+        end do
         do j = 1, ny
-          xi = yc(j)/(0.5_rp*ly) - 1._rp
-          u(i0:nxl,j,k) = 1._rp - xi**2
+          yy = merge(yf(j), yc(j), faces)
+          py(i,j,k) = col(j)*(1._rp - yy**2)
         end do
-      end do
-      w = 0; v = 0
-      return
-    end if
-    open(newunit=iu, file='tswave.dat', status='old', action='read', iostat=ios)
-    if (ios /= 0) call abort_run('init_type=tswave needs tswave.dat (tools/os_tswave.py)')
-    read(iu,*) alpha_ts, cr, ci, ncoef
-    allocate(c4(4, 0:ncoef))
-    do n = 0, ncoef
-      read(iu,*) c4(:,n)
-    end do
-    close(iu)
-    if (myid == 0) write(*,'(a,f8.4,a,2f12.8)') ' TS wave: alpha =', alpha_ts, '  c (Orr-Sommerfeld) =', cr, ci
-    h = 0.5_rp*ly
-    do k = 1, nzl
-      do j = 1, ny
-        do i = 1, nxl
-          ig = ioff + i
-          ! u at (x-face, y-centre)
-          xi = yc(j)/h - 1._rp
-          x  = ig*dx
-          call cheb_eval(xi, c4, ncoef, vh, uh)
-          ph = cmplx(cos(alpha_ts*x), sin(alpha_ts*x), rp)
-          u(i,j,k) = (1._rp - xi**2) + ts_amp*real(uh*ph, rp)
-          w(i,j,k) = 0._rp
-          ! v at (x-centre, y-face)
-          if (j < ny) then
-            xi = yf(j)/h - 1._rp
-            x  = (ig-0.5_rp)*dx
-            call cheb_eval(xi, c4, ncoef, vh, uh)
-            ph = cmplx(cos(alpha_ts*x), sin(alpha_ts*x), rp)
-            v(i,j,k) = ts_amp*real(vh*ph, rp)
-          end if
-        end do
+        if (faces) py(i,ny,k) = 0._rp
       end do
     end do
-    v(:, 0, :) = 0; v(:, ny, :) = 0
-  end subroutine init_tswave
+    !$acc update device(py)
+    call filter_xz(py, kind, ax, az, n1)
+    !$acc update self(py)
+    a = 0
+    a(1:nxl, 1:ny, 1:nzl) = py
+  end subroutine random_field
   !
-  ! evaluate the Chebyshev series of vhat and uhat at xx in [-1,1]
-  subroutine cheb_eval(xx, c4, ncoef, vv, uu)
-      integer,  intent(in) :: ncoef
-      real(rp), intent(in) :: xx, c4(4,0:ncoef)
-      complex(rp), intent(out) :: vv, uu
-      real(rp) :: t0, t1, t2
-      integer :: m
-      t0 = 1._rp; t1 = xx
-      vv = cmplx(c4(1,0), c4(2,0), rp)*t0; uu = cmplx(c4(3,0), c4(4,0), rp)*t0
-      do m = 1, ncoef
-        if (m == 1) then
-          t2 = t1
-        else
-          t2 = 2*xx*t1 - t0; t0 = t1; t1 = t2
-        end if
-        vv = vv + cmplx(c4(1,m), c4(2,m), rp)*t2
-        uu = uu + cmplx(c4(3,m), c4(4,m), rp)*t2
-      end do
-  end subroutine cheb_eval
+  ! project (u,v,w) (host values) to divergence-free and scale the rms to rms_target
+  ! (rms = sqrt(<u'u'+v'v'+w'w'>/3), as in HiCHAN)
+  subroutine project_scale(rms_target)
+    real(rp), intent(in) :: rms_target
+    real(rp) :: e, fac
+    !$acc update device(u, v, w)
+    call update_bcs(u, v, w, 0._rp, 0._rp)
+    call project(1._rp)
+    call update_bcs(u, v, w, 0._rp, 0._rp)
+    e = 2._rp*kinetic_energy(u, v, w, hc, hf)/3._rp
+    fac = 0._rp
+    if (e > 0._rp) fac = rms_target/sqrt(e)
+    !$acc update self(u, v, w)
+    u = fac*u; v = fac*v; w = fac*w
+  end subroutine project_scale
   !
-  subroutine write_restart()
-    call write_field('restart_u.bin', u); call write_field('restart_v.bin', v)
-    call write_field('restart_w.bin', w); call write_field('restart_p.bin', p)
-    if (scalar) call write_field('restart_s.bin', sc)
-    call write_header('restart.hdr', istep, time)
-  end subroutine write_restart
-  !
-  subroutine write_stats()
-    integer :: iu, j
-    real(rp) :: m(ny, nprof), utau, yplus, db, dt_
-    m = pstat/nstat_samples
-    call wall_shear(m, db, dt_)
-    utau = sqrt(0.5_rp*visc*(abs(db)+abs(dt_)))
-    if (myid == 0) then
-      open(newunit=iu, file='stats.out', status='replace', action='write')
-      write(iu,'(a,i8,a,es14.6,a,es14.6)') '# samples: ', nstat_samples, '   u_tau: ', utau, &
-           '   Re_tau: ', utau*0.5_rp*ly/visc
-      write(iu,'(a)') '# yc  y+  <u>  u_rms  w_rms  <uv>(cell centre, total)  yf  <v>  v_rms'
-      do j = 1, ny
-        yplus = min(yc(j), ly-yc(j))*utau/visc
-        write(iu,'(9es16.8)') yc(j), yplus, m(j,1), sqrt(max(m(j,4)-m(j,1)**2,0._rp)), &
-             sqrt(max(m(j,6)-m(j,3)**2,0._rp)), m(j,7), yf(j), m(j,2), sqrt(max(m(j,5)-m(j,2)**2,0._rp))
+  subroutine init_velocity()
+    real(rp) :: ulam, uref, y, x, z, kx, kz, wts(4)
+    real(rp), allocatable :: lu(:,:,:), lv(:,:,:), lw(:,:,:)
+    complex(rp), allocatable :: md(:,:)
+    complex(rp) :: mu, mw, ph
+    real(rp) :: ur, ui, vr, vi, wr, wi
+    integer :: i, j, k, iu, ios, idx(4)
+    ulam = 1.5_rp*ubulk
+    if (forcing == 'cpg') ulam = 0.5_rp*dpdx*re
+    if (trim(init_type) == 'zero' .or. trim(init_type) == 'zero_noise') ulam = 0._rp
+    uref = (2._rp/3._rp)*abs(ulam)
+    if (uref == 0._rp) uref = 1._rp
+    u = 0; v = 0; w = 0
+    select case (trim(init_type))
+    case ('laminar', 'zero')
+    case ('noise', 'zero_noise')
+      call random_field(u, 1, init_seed, .false., 1, max(1,nx/6), max(1,nz/6), 1)
+      call random_field(v, 2, init_seed, .true.,  1, max(1,nx/6), max(1,nz/6), 1)
+      call random_field(w, 3, init_seed, .false., 1, max(1,nx/6), max(1,nz/6), 1)
+      call project_scale(init_amp*uref)
+    case ('largescale')
+      ! large scales (wavelengths L/ls_nmax .. L/ls_nmin), rms init_amp*U_b, plus noise, rms init_noise*U_b
+      allocate(lu, lv, lw, mold=u)
+      call random_field(u, 1, init_seed, .false., 2, min(ls_nmax,nx/2-1), min(ls_nmax,nz/2-1), ls_nmin)
+      call random_field(v, 2, init_seed, .true.,  2, min(ls_nmax,nx/2-1), min(ls_nmax,nz/2-1), ls_nmin)
+      call random_field(w, 3, init_seed, .false., 2, min(ls_nmax,nx/2-1), min(ls_nmax,nz/2-1), ls_nmin)
+      call project_scale(init_amp*uref)
+      lu = u; lv = v; lw = w
+      call random_field(u, 1, init_seed+1000, .false., 1, max(1,nx/3), max(1,nz/3), 1)
+      call random_field(v, 2, init_seed+1000, .true.,  1, max(1,nx/3), max(1,nz/3), 1)
+      call random_field(w, 3, init_seed+1000, .false., 1, max(1,nx/3), max(1,nz/3), 1)
+      call project_scale(init_noise*uref)
+      u = u + lu; v = v + lv; w = w + lw
+      deallocate(lu, lv, lw)
+    case ('mode')
+      ! one Fourier mode from mode_file: ny lines Re(u) Im(u) Re(v) Im(v) Re(w) Im(w) at the grid
+      ! points (HiCHAN format); u, w interpolated to the cell centres; field 2*init_amp*Re[..]
+      allocate(md(0:ny,3))
+      open(newunit=iu, file=trim(mode_file), status='old', action='read', iostat=ios)
+      if (ios /= 0) call abort_run('cannot open mode file '//trim(mode_file))
+      do j = 0, ny
+        read(iu,*,iostat=ios) ur, ui, vr, vi, wr, wi
+        if (ios /= 0) call abort_run('mode file too short')
+        md(j,:) = [cmplx(ur,ui,rp), cmplx(vr,vi,rp), cmplx(wr,wi,rp)]
       end do
       close(iu)
-    end if
-    if (scalar) call write_stats_scalar(m, utau)
-  end subroutine write_stats
-  !
-  subroutine write_stats_scalar(m, utau)
-    real(rp), intent(in) :: m(ny, nprof), utau
-    real(rp) :: ms(ny, nprof_s), db, dt_, yplus, vc
-    integer :: iu, j
-    ms = sstat/nstat_samples
-    call wall_grad(ms(:,1), sc_bot, sc_top, db, dt_)
-    if (myid == 0) then
-      open(newunit=iu, file='stats_scalar.out', status='replace', action='write')
-      write(iu,'(a,i8,a,2es14.6)') '# samples: ', nstat_samples, '   d<theta>/dy at bottom, top wall: ', db, dt_
-      write(iu,'(a)') '# yc  y+  <theta>  theta_rms  <v''theta''>  <u''theta''>  <w''theta''>'
+      kx = 2*pi*mode_kx/lx; kz = 2*pi*mode_kz/lz
       do j = 1, ny
-        yplus = min(yc(j), ly-yc(j))*utau/visc
-        vc = 0.5_rp*m(j,2)                      ! <v> at the centre (v = 0 at the bottom wall)
-        if (j > 1) vc = vc + 0.5_rp*m(j-1,2)
-        write(iu,'(7es16.8)') yc(j), yplus, ms(j,1), sqrt(max(ms(j,2)-ms(j,1)**2,0._rp)), &
-             ms(j,3) - vc*ms(j,1), ms(j,4) - m(j,1)*ms(j,1), ms(j,5) - m(j,3)*ms(j,1)
+        call interp_weights(yc(j), ny+1, yf(0:ny), idx, wts)
+        mu = sum(wts*md(idx-1,1)); mw = sum(wts*md(idx-1,3))
+        do k = 1, nzl
+          do i = 1, nxl
+            x = (ioff+i)*dx; z = (koff+k-0.5_rp)*dz
+            ph = cmplx(cos(kx*x+kz*z), sin(kx*x+kz*z), rp)
+            u(i,j,k) = 2*init_amp*real(mu*ph, rp)
+            x = (ioff+i-0.5_rp)*dx; z = (koff+k)*dz
+            ph = cmplx(cos(kx*x+kz*z), sin(kx*x+kz*z), rp)
+            w(i,j,k) = 2*init_amp*real(mw*ph, rp)
+            if (j < ny) then
+              x = (ioff+i-0.5_rp)*dx; z = (koff+k-0.5_rp)*dz
+              ph = cmplx(cos(kx*x+kz*z), sin(kx*x+kz*z), rp)
+              v(i,j,k) = 2*init_amp*real(md(j,2)*ph, rp)
+            end if
+          end do
+        end do
+      end do
+      deallocate(md)
+    case default
+      call abort_run('unknown init_type '//trim(init_type))
+    end select
+    ! laminar (and Couette) base flow
+    do j = 1, ny
+      y = yc(j)
+      u(1:nxl,j,1:nzl) = u(1:nxl,j,1:nzl) + ulam*(1._rp - y**2) + 0.5_rp*(uwall_bot*(1-y) + uwall_top*(1+y))
+    end do
+    v(:,0,:) = 0; v(:,ny,:) = 0
+    !$acc update device(u, v, w)
+  end subroutine init_velocity
+  !
+  subroutine init_scalar(m)
+    integer, intent(in) :: m
+    real(rp) :: y, x, z, kx, kz, wts(4), e, ur, ui, fac
+    complex(rp), allocatable :: md(:)
+    complex(rp) :: ms
+    integer :: i, j, k, iu, ios, idx(4)
+    sc(:,:,:,m) = 0
+    select case (trim(sinit(m)))
+    case ('linear', 'noise', 'mode', 'zero')
+    case default
+      call abort_run('unknown sinit '//trim(sinit(m)))
+    end select
+    if (trim(sinit(m)) == 'noise') then
+      call random_field(sc(:,:,:,m), 3+m, init_seed, .false., 1, max(1,nx/6), max(1,nz/6), 1)
+      e = 0._rp
+      do j = 1, ny
+        e = e + hc(j)*sum(sc(1:nxl,j,1:nzl,m)**2)
+      end do
+      call MPI_Allreduce(MPI_IN_PLACE, e, 1, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
+      e = e/(2._rp*real(nx,rp)*real(nz,rp))
+      fac = 0._rp; if (e > 0._rp) fac = init_amp/sqrt(e)
+      sc(:,:,:,m) = fac*sc(:,:,:,m)
+    end if
+    if (trim(sinit(m)) == 'mode') then
+      ! stag4dns extension: ny lines Re(s) Im(s) at the grid points, field 2*init_amp*Re[..]
+      allocate(md(0:ny))
+      open(newunit=iu, file=trim(smode_file), status='old', action='read', iostat=ios)
+      if (ios /= 0) call abort_run('cannot open scalar mode file '//trim(smode_file))
+      do j = 0, ny
+        read(iu,*,iostat=ios) ur, ui
+        if (ios /= 0) call abort_run('scalar mode file too short')
+        md(j) = cmplx(ur, ui, rp)
       end do
       close(iu)
+      kx = 2*pi*mode_kx/lx; kz = 2*pi*mode_kz/lz
+      do j = 1, ny
+        call interp_weights(yc(j), ny+1, yf(0:ny), idx, wts)
+        ms = sum(wts*md(idx-1))
+        do k = 1, nzl
+          do i = 1, nxl
+            x = (ioff+i-0.5_rp)*dx; z = (koff+k-0.5_rp)*dz
+            sc(i,j,k,m) = 2*init_amp*real(ms*cmplx(cos(kx*x+kz*z), sin(kx*x+kz*z), rp), rp)
+          end do
+        end do
+      end do
+      deallocate(md)
     end if
-  end subroutine write_stats_scalar
+    if (trim(sinit(m)) /= 'zero' .and. sbc_bot(m) == 'D' .and. sbc_top(m) == 'D') then
+      do j = 1, ny
+        y = yc(j)
+        sc(1:nxl,j,1:nzl,m) = sc(1:nxl,j,1:nzl,m) + 0.5_rp*(sval_bot(m)*(1-y) + sval_top(m)*(1+y))
+      end do
+    end if
+    !$acc update device(sc(:,:,:,m))
+  end subroutine init_scalar
 end program stag4dns

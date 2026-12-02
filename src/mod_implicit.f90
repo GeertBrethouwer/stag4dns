@@ -1,15 +1,16 @@
 !-----------------------------------------------------------------------
-! stag4dns -- implicit (Crank-Nicolson) wall-normal viscous term
+! stag4dns -- implicit (theta-method) wall-normal viscous term
 !
-! IMEX RK3/CN substage k (alpha_k = gamma_k + zeta_k, c = alpha_k*dt*nu/2):
+! IMEX RK3/theta substage k (beta_k = gamma_k + zeta_k, theta = visc_theta;
+! 0.5 = Crank-Nicolson, 1 = backward Euler):
 !
-!   (I - c Ly) u* = u + dt*(gamma_k N^(k-1) + zeta_k N^(k-2)) + c (Ly u + 2 b)
+!   (I - theta*c Ly) u* = u + dt*(gamma_k N^(k-1) + zeta_k N^(k-2))
+!                         + (1-theta)*c Ly u + c b,          c = beta_k*dt*nu
 !
 ! N : explicit terms (convection, x/z diffusion, forcing),
 ! Ly: 4th-order wall-normal Laplacian table (lyu at centres for u,w;
 !     lyv at interior faces for v), b: wall-velocity contribution of Ly
-!     (only for u: moving walls).  The time-level-n part c*Ly*u and the
-!     wall terms are added explicitly, the other half implicitly (A-stable).
+!     (only for u: moving walls; known at both time levels).
 ! Each (x,z) column gives a banded system (half-bandwidth <= 4) solved
 ! directly without pivoting (one GPU thread per column, coalesced in i);
 ! I - c*Ly has a real spectrum >= 1 (Ly has real negative eigenvalues).
@@ -23,13 +24,14 @@ module mod_implicit
   public :: cn_rhs, helmholtz_y
 contains
   !
-  ! right-hand side of the CN substage, stored in place into u, v, w;
+  ! right-hand side of the theta substage, stored in place into u, v, w;
   ! ruo, rvo, rwo are used as scratch and finally set to the new N
-  subroutine cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, gdt, zdt, c, uwb, uwt)
+  ! cexp = (1-theta)*beta*dt*nu, ctot = beta*dt*nu
+  subroutine cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, gdt, zdt, cexp, ctot, uwb, uwt)
     real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, ruo, rvo, rwo
     real(rp), intent(in),    dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, rv, rw
     real(rp), intent(in) :: lyu(-nbmax:nbmax,1:ny), lyu_bc(2,1:ny), lyv(-nbmax:nbmax,0:ny)
-    real(rp), intent(in) :: gdt, zdt, c, uwb, uwt
+    real(rp), intent(in) :: gdt, zdt, cexp, ctot, uwb, uwt
     integer  :: i, j, k, m, nxl_, nzl_, ny_
     real(rp) :: su, sv, sw
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
@@ -38,22 +40,22 @@ contains
     do k = 1, nzl_
       do j = 1, ny_
         do i = 1, nxl_
-          su = 2*(lyu_bc(1,j)*uwb + lyu_bc(2,j)*uwt)
+          su = 0._rp
           sw = 0._rp
           !$acc loop seq
           do m = -nbmax, nbmax
             su = su + lyu(m,j)*u(i,j+m,k)
             sw = sw + lyu(m,j)*w(i,j+m,k)
           end do
-          ruo(i,j,k) = gdt*ru(i,j,k) + zdt*ruo(i,j,k) + c*su
-          rwo(i,j,k) = gdt*rw(i,j,k) + zdt*rwo(i,j,k) + c*sw
+          ruo(i,j,k) = gdt*ru(i,j,k) + zdt*ruo(i,j,k) + cexp*su + ctot*(lyu_bc(1,j)*uwb + lyu_bc(2,j)*uwt)
+          rwo(i,j,k) = gdt*rw(i,j,k) + zdt*rwo(i,j,k) + cexp*sw
           if (j < ny_) then
             sv = 0._rp
             !$acc loop seq
             do m = -nbmax, nbmax
               sv = sv + lyv(m,j)*v(i,j+m,k)
             end do
-            rvo(i,j,k) = gdt*rv(i,j,k) + zdt*rvo(i,j,k) + c*sv
+            rvo(i,j,k) = gdt*rv(i,j,k) + zdt*rvo(i,j,k) + cexp*sv
           end if
         end do
       end do

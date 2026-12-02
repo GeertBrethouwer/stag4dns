@@ -8,19 +8,20 @@ module mod_diag
   use mod_decomp
   implicit none
   private
-  public :: compute_dt, bulk_velocity, kinetic_energy, perturbation_energy, max_divergence, plane_profiles, nprof
+  public :: conv_rate, bulk_velocity, kinetic_energy, perturbation_energy, max_divergence, plane_profiles, nprof, &
+            mode_energy, grad_max, mean_profile, kconv
   integer, parameter :: nprof = 7   ! <u>,<v>,<w>,<uu>,<vv>,<ww>,<uv>
+  ! largest modified wavenumber (times the grid spacing) of the 4th-order convection operator:
+  ! (9/8) sin(th) - (1/24) sin(3 th) at th = pi/2  ->  |lambda| dt = kconv*dt*sum|u_i|/d_i
+  real(rp), parameter :: kconv = 7._rp/6._rp
 contains
   !
-  ! convective limit: cfl / max(|u|/dx + |v|/dy + |w|/dz)
-  ! viscous limit   : 2.5 / (nu * spectral-radius bound of the 4th-order Laplacian)
-  !                   (x,z parts only when the wall-normal term is implicit)
-  subroutine compute_dt(u, v, w, hc, hf, dx, dz, nu, lam_y_max, cfl, implicit_y, dt_conv, dt_visc)
+  ! max over the grid of |u|/dx + |v|/dy + |w|/dz (the advective time-step limit is
+  ! dt = cfl/(kconv*conv_rate): cfl is |lambda dt| on the imaginary axis, as in HiCHAN)
+  function conv_rate(u, v, w, hc, dx, dz) result(gmax)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
-    real(rp), intent(in)  :: hc(jlo:jhi), hf(jlo:jhi), dx, dz, nu, lam_y_max, cfl
-    logical,  intent(in)  :: implicit_y
-    real(rp), intent(out) :: dt_conv, dt_visc
-    real(rp) :: smax, gmax, s, idx, idz
+    real(rp), intent(in)  :: hc(jlo:jhi), dx, dz
+    real(rp) :: gmax, smax, s, idx, idz
     integer  :: i, j, k, ierr, nxl_, nzl_, ny_
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz
@@ -36,11 +37,27 @@ contains
       end do
     end do
     call MPI_Allreduce(smax, gmax, 1, MPI_DOUBLE_PRECISION, MPI_MAX, comm_cart, ierr)
-    dt_conv = cfl/max(gmax, 1.e-30_rp)
-    s = nu*(-l0 + 2*(l1 - l2 + l3))*(idx**2 + idz**2)
-    if (.not. implicit_y) s = s + nu*lam_y_max   ! y-diffusion limit only if explicit
-    dt_visc = 2.5_rp/max(s, 1.e-30_rp)
-  end subroutine compute_dt
+  end function conv_rate
+  !
+  ! max |grad s| (2nd-order differences; for the buoyancy time-step limit)
+  function grad_max(s, hf, dx, dz) result(gmax)
+    real(rp), intent(in) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), hf(jlo:jhi), dx, dz
+    real(rp) :: gmax, smax, g
+    integer  :: i, j, k, ierr, nxl_, nzl_, ny_
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    smax = 0._rp
+    !$acc parallel loop collapse(3) default(present) reduction(max:smax) private(g)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+          g = sqrt(((s(i+1,j,k)-s(i,j,k))/dx)**2 + ((s(i,j+1,k)-s(i,j,k))/hf(j))**2 + &
+                   ((s(i,j,k+1)-s(i,j,k))/dz)**2)
+          smax = max(smax, g)
+        end do
+      end do
+    end do
+    call MPI_Allreduce(smax, gmax, 1, MPI_DOUBLE_PRECISION, MPI_MAX, comm_cart, ierr)
+  end function grad_max
   !
   ! volume-averaged streamwise velocity
   function bulk_velocity(u, hc) result(ub)
@@ -115,6 +132,70 @@ contains
     end do
     e = 0.5_rp*g/(vol*real(nx,rp)*real(nz,rp))
   end function perturbation_energy
+  !
+  ! energy of the Fourier mode (ikx, ikz) as in HiCHAN: integral over y of |c_u|^2+|c_v|^2+|c_w|^2,
+  ! c = (1/(nx nz)) sum f exp(-i(kx x + kz z)) (the real field holds 2 Re[c exp(i(kx x + kz z))])
+  function mode_energy(u, v, w, hc, hf, dx, dz, ikx, ikz) result(e)
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
+    real(rp), intent(in) :: hc(jlo:jhi), hf(jlo:jhi), dx, dz
+    integer,  intent(in) :: ikx, ikz
+    real(rp) :: e, loc(ny,6), glob(ny,6), kx, kz, s1, s2, s3, s4, s5, s6, ph, x, z
+    integer  :: i, j, k, ierr, nxl_, nzl_, ny_, io, ko
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny; io = ioff; ko = koff
+    kx = 2*pi*ikx/(nx*dx); kz = 2*pi*ikz/(nz*dz)
+    !$acc data create(loc)
+    !$acc parallel loop gang default(present) private(s1,s2,s3,s4,s5,s6)
+    do j = 1, ny_
+      s1 = 0; s2 = 0; s3 = 0; s4 = 0; s5 = 0; s6 = 0
+      !$acc loop vector collapse(2) reduction(+:s1,s2,s3,s4,s5,s6) private(ph, x, z)
+      do k = 1, nzl_
+        do i = 1, nxl_
+          x = (io+i-0.5_rp)*dx; z = (ko+k-0.5_rp)*dz
+          ph = kx*(x+0.5_rp*dx) + kz*z                 ! u: x-face
+          s1 = s1 + u(i,j,k)*cos(ph); s2 = s2 - u(i,j,k)*sin(ph)
+          ph = kx*x + kz*z                             ! v: centre in x and z
+          s3 = s3 + v(i,j,k)*cos(ph); s4 = s4 - v(i,j,k)*sin(ph)
+          ph = kx*x + kz*(z+0.5_rp*dz)                 ! w: z-face
+          s5 = s5 + w(i,j,k)*cos(ph); s6 = s6 - w(i,j,k)*sin(ph)
+        end do
+      end do
+      loc(j,1) = s1; loc(j,2) = s2; loc(j,3) = s3; loc(j,4) = s4; loc(j,5) = s5; loc(j,6) = s6
+    end do
+    !$acc update self(loc)
+    !$acc end data
+    call MPI_Allreduce(loc, glob, 6*ny, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
+    glob = glob/(real(nx,rp)*real(nz,rp))
+    e = 0._rp
+    do j = 1, ny
+      e = e + hc(j)*(glob(j,1)**2 + glob(j,2)**2 + glob(j,5)**2 + glob(j,6)**2)
+      if (j < ny) e = e + hf(j)*(glob(j,3)**2 + glob(j,4)**2)
+    end do
+  end function mode_energy
+  !
+  ! plane average of a cell-centred field
+  subroutine mean_profile(s, prof)
+    real(rp), intent(in) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), intent(out) :: prof(ny)
+    real(rp) :: loc(ny), s1
+    integer  :: i, j, k, ierr, nxl_, nzl_, ny_
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    !$acc data create(loc)
+    !$acc parallel loop gang default(present) private(s1)
+    do j = 1, ny_
+      s1 = 0
+      !$acc loop vector collapse(2) reduction(+:s1)
+      do k = 1, nzl_
+        do i = 1, nxl_
+          s1 = s1 + s(i,j,k)
+        end do
+      end do
+      loc(j) = s1
+    end do
+    !$acc update self(loc)
+    !$acc end data
+    call MPI_Allreduce(loc, prof, ny, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
+    prof = prof/(real(nx,rp)*real(nz,rp))
+  end subroutine mean_profile
   !
   function max_divergence(d) result(dm)
     real(rp), intent(in) :: d(nxl, ny, nzl)

@@ -21,7 +21,7 @@ module mod_rhs
   use mod_timer
   implicit none
   private
-  public :: update_bcs, bc_ghost_y, momentum_rhs, divergence, correct_vel
+  public :: update_bcs, bc_ghost_y, momentum_rhs, divergence, correct_vel, add_buoyancy
 contains
   !
   subroutine update_bcs(u, v, w, uwb, uwt)
@@ -210,6 +210,28 @@ contains
       end do
     end do
   end subroutine momentum_rhs
+  !
+  ! Boussinesq buoyancy of one scalar: (ru,rv,rw) += f*s, f = -ri*gvec, with s interpolated
+  ! (4th order) from the cell centres to the u, v, w points (y ghosts of s must be valid)
+  subroutine add_buoyancy(ru, rv, rw, s, f)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, rv, rw
+    real(rp), intent(in) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), f(3)
+    integer  :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: fx, fy, fz
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    fx = f(1); fy = f(2); fz = f(3)
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+          if (fx /= 0._rp) ru(i,j,k) = ru(i,j,k) + fx*(b1*(s(i,j,k)+s(i+1,j,k)) - b3*(s(i-1,j,k)+s(i+2,j,k)))
+          if (fz /= 0._rp) rw(i,j,k) = rw(i,j,k) + fz*(b1*(s(i,j,k)+s(i,j,k+1)) - b3*(s(i,j,k-1)+s(i,j,k+2)))
+          if (fy /= 0._rp .and. j < ny_) &
+            rv(i,j,k) = rv(i,j,k) + fy*(b1*(s(i,j,k)+s(i,j+1,k)) - b3*(s(i,j-1,k)+s(i,j+2,k)))
+        end do
+      end do
+    end do
+  end subroutine add_buoyancy
   !
   !---------------------------------------------------------------------
   ! divergence at cell centres (times fac), written into a y-pencil array

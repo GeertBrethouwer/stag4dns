@@ -1,0 +1,30 @@
+!======================================================================================================
+!  2D Tollmien-Schlichting wave, Re = 5000 (centreline velocity), alpha = 1.12: the TS test of HiCHAN
+!  (examples/ts_wave; Lenaers et al. 2014, Sec. 5.1) with the same input, except nx (grid points here).
+!  1) python3 ../../tools/os_mode.py --re 5000 --alpha 1.12 --ny 65 --grid tanh --galpha 4.0 -o mode.in
+!  2) run, 3) python3 ../../tools/check_mode.py : E_mode ~ exp(2 omega_i t), omega_i = -2.7829e-3
+!======================================================================================================
+&grid
+  nx = 48, nz = 4, ny = 65             ! stag4dns: nx, nz are grid points (HiCHAN: nx = 4 Fourier modes)
+  lx = 5.609986881410345, lz = 1.0     ! lx = 2 pi / 1.12
+  grid_type = 'tanh', grid_alpha = 4.0
+/
+&physics
+  re = 5000., forcing = 'cfr'
+  ubulk = 0.6666666666666667           ! laminar Poiseuille with centreline velocity 1
+  visc_theta = 0.0
+/
+&time
+  nstep = 1000000, tmax = 30.0, fixed_dt = .true., dt = 0.002
+/
+&init
+  init_type = 'mode', mode_file = 'mode.in', mode_kx = 1, mode_kz = 0
+  init_amp = 1.e-6                     ! small: linear regime
+/
+&output
+  iout_log = 250, iout_stats = 0, iout_save_stats = 0, iout_restart = 0
+  mode_log_kx = 1, mode_log_kz = 0     ! energy of the TS mode in column 10 of log.dat
+/
+&scalars
+  nscal = 0
+/

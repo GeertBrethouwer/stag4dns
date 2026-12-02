@@ -1,17 +1,18 @@
 !-----------------------------------------------------------------------
-! stag4dns -- passive scalar theta at cell centres
+! stag4dns -- scalars s_n at cell centres (n = 1..nscal)
 !
-!   d(theta)/dt + d(u_j theta)/dx_j = kappa Lap(theta) + Q
+!   ds/dt + d(u_j s)/dx_j = kappa Lap(s) + Q_c + Q_u u/ubulk,  kappa = 1/(Re Pr)
 !
 ! Convection: 4th-order divergence form (Morinishi-type 9/8 d1 - 1/8 d3
-! split).  The staggered face velocities are the fluxing velocities at
-! +-1/2 and +-3/2, and the transported values are 2-point averages over
-! +-1/2 and +-3/2.  With the exactly projected 4th-order continuity the
-! scalar variance  sum h*theta^2  is conserved discretely (interior).
-! In y the Jacobian form is used (divide by the cell metric hc).
-! Diffusion: same 4th-order D4*G4 operators as the momentum equations
-! (lyu table in y with Dirichlet wall values theta_bot, theta_top).
-! Ghost cells: odd reflection about the wall value.
+! split): the staggered face velocities are the fluxing velocities at
+! +-1/2 and +-3/2, the transported values 2-point averages over +-1/2 and
+! +-3/2.  With the exactly projected 4th-order continuity the scalar
+! variance  sum h s^2  is conserved discretely (interior).  In y the
+! Jacobian form is used (divide by the cell metric hc).
+! Diffusion: 4th-order D4*G4 operators; in y a per-scalar table built
+! for the wall types: 'D' (value) or 'N' (gradient ds/dy) at each wall.
+! Ghost cells for convection: odd reflection about the wall value ('D'),
+! linear extrapolation with the wall gradient ('N').
 !-----------------------------------------------------------------------
 module mod_scalar
   use mpi
@@ -20,41 +21,51 @@ module mod_scalar
   use mod_timer
   implicit none
   private
-  public :: update_bcs_s, scalar_rhs, cn_rhs_s, scalar_profiles, scalar_variance, nprof_s
-  integer, parameter :: nprof_s = 5   ! <s>, <ss>, <vs>, <us>, <ws>
+  public :: update_bcs_s, scalar_rhs, theta_rhs_s
 contains
   !
-  subroutine update_bcs_s(s, sb, st)
+  subroutine update_bcs_s(s, bcb, bct, vb, vt, yc)
     real(rp), intent(inout) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    real(rp), intent(in) :: sb, st
+    character(len=1), intent(in) :: bcb, bct
+    real(rp), intent(in) :: vb, vt, yc(jlo:jhi)
     integer :: i, k, m, n
+    logical :: nb, nt
     call tic('bc:halo_xz'); call halo_xz(s); call toc('bc:halo_xz')
     call tic('bc:ghost_y')
-    n = ny
+    n = ny; nb = (bcb == 'N'); nt = (bct == 'N')
     !$acc parallel loop collapse(2) default(present)
     do k = 1-ng, nzl+ng
       do i = 1-ng, nxl+ng
         !$acc loop seq
         do m = 1, ngy
-          s(i,1-m,k) = 2*sb - s(i,m,k)
-          s(i,n+m,k) = 2*st - s(i,n+1-m,k)
+          if (nb) then
+            s(i,1-m,k) = s(i,m,k) - vb*(yc(m) - yc(1-m))
+          else
+            s(i,1-m,k) = 2*vb - s(i,m,k)
+          end if
+          if (nt) then
+            s(i,n+m,k) = s(i,n+1-m,k) + vt*(yc(n+m) - yc(n+1-m))
+          else
+            s(i,n+m,k) = 2*vt - s(i,n+1-m,k)
+          end if
         end do
       end do
     end do
     call toc('bc:ghost_y')
   end subroutine update_bcs_s
   !
-  ! rs = -div(u theta) + kappa*(Lx + Lz + yvis*Ly)(theta) + q
-  subroutine scalar_rhs(u, v, w, s, rs, hc, lyu, lyu_bc, dx, dz, kappa, q, sb, st, yvis)
+  ! rs = -div(u s) + kappa*(Lx + Lz + yvis*Ly)(s) + qc + qu*u
+  ! (yvis = 1: wall-normal diffusion explicit; 0: treated by theta_rhs_s/helmholtz_y)
+  subroutine scalar_rhs(u, v, w, s, rs, hc, tab, tabbc, dx, dz, kappa, qc, qu, vb, vt, yvis)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, s
     real(rp), intent(out) :: rs(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    real(rp), intent(in) :: hc(jlo:jhi), lyu(-nbmax:nbmax,1:ny), lyu_bc(2,1:ny)
-    real(rp), intent(in) :: dx, dz, kappa, q, sb, st, yvis
+    real(rp), intent(in) :: hc(jlo:jhi), tab(-nbmax:nbmax,1:ny), tabbc(2,1:ny)
+    real(rp), intent(in) :: dx, dz, kappa, qc, qu, vb, vt, yvis
     integer  :: i, j, k, m, nxl_, nzl_, ny_
-    real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, lap
+    real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, lap, uc
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
-    !$acc parallel loop collapse(3) default(present) private(cx, cy, cz, vl, lap)
+    !$acc parallel loop collapse(3) default(present) private(cx, cy, cz, vl, lap, uc)
     do k = 1, nzl_
       do j = 1, ny_
         do i = 1, nxl_
@@ -65,28 +76,29 @@ contains
              - a3*(v(i,j+1,k)*(s(i,j,k)+s(i,j+3,k)) - v(i,j-2,k)*(s(i,j-3,k)+s(i,j,k)))
           cz = a1*(w(i,j,k)*(s(i,j,k)+s(i,j,k+1)) - w(i,j,k-1)*(s(i,j,k-1)+s(i,j,k))) &
              - a3*(w(i,j,k+1)*(s(i,j,k)+s(i,j,k+3)) - w(i,j,k-2)*(s(i,j,k-3)+s(i,j,k)))
-          vl = lyu_bc(1,j)*sb + lyu_bc(2,j)*st
+          vl = tabbc(1,j)*vb + tabbc(2,j)*vt
           !$acc loop seq
           do m = -nbmax, nbmax
-            vl = vl + lyu(m,j)*s(i,j+m,k)
+            vl = vl + tab(m,j)*s(i,j+m,k)
           end do
           lap = (l0*s(i,j,k) + l1*(s(i+1,j,k)+s(i-1,j,k)) + l2*(s(i+2,j,k)+s(i-2,j,k)) &
                  + l3*(s(i+3,j,k)+s(i-3,j,k)))*idx2 &
               + (l0*s(i,j,k) + l1*(s(i,j,k+1)+s(i,j,k-1)) + l2*(s(i,j,k+2)+s(i,j,k-2)) &
                  + l3*(s(i,j,k+3)+s(i,j,k-3)))*idz2 + yvis*vl
-          rs(i,j,k) = -0.5_rp*(cx*idx + cy/hc(j) + cz*idz) + kappa*lap + q
+          uc = b1*(u(i-1,j,k)+u(i,j,k)) - b3*(u(i-2,j,k)+u(i+1,j,k))     ! u at the cell centre
+          rs(i,j,k) = -0.5_rp*(cx*idx + cy/hc(j) + cz*idz) + kappa*lap + qc + qu*uc
         end do
       end do
     end do
   end subroutine scalar_rhs
   !
-  ! explicit part of the Crank-Nicolson substage for the scalar (in place):
-  !   s <- s + gdt*rs + zdt*rso + c*(Ly s + 2 b),  rso <- rs
-  ! followed by helmholtz_y(s, lyu, ..., c) in the caller
-  subroutine cn_rhs_s(s, rs, rso, lyu, lyu_bc, gdt, zdt, c, sb, st)
+  ! explicit part of a theta-method substage (in place), followed by helmholtz_y(s, tab, .., cimp):
+  !   s <- s + gdt*rs + zdt*rso + cexp*(Ly s)_interior + ctot*(wall terms),  rso <- rs
+  ! cexp = (1-theta) beta dt kappa, ctot = beta dt kappa (wall data are known at both levels)
+  subroutine theta_rhs_s(s, rs, rso, tab, tabbc, gdt, zdt, cexp, ctot, vb, vt)
     real(rp), intent(inout) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), rso(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), intent(in) :: rs(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    real(rp), intent(in) :: lyu(-nbmax:nbmax,1:ny), lyu_bc(2,1:ny), gdt, zdt, c, sb, st
+    real(rp), intent(in) :: tab(-nbmax:nbmax,1:ny), tabbc(2,1:ny), gdt, zdt, cexp, ctot, vb, vt
     integer  :: i, j, k, m, nxl_, nzl_, ny_
     real(rp) :: a
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
@@ -94,12 +106,12 @@ contains
     do k = 1, nzl_
       do j = 1, ny_
         do i = 1, nxl_
-          a = 2*(lyu_bc(1,j)*sb + lyu_bc(2,j)*st)
+          a = 0._rp
           !$acc loop seq
           do m = -nbmax, nbmax
-            a = a + lyu(m,j)*s(i,j+m,k)
+            a = a + tab(m,j)*s(i,j+m,k)
           end do
-          rso(i,j,k) = gdt*rs(i,j,k) + zdt*rso(i,j,k) + c*a
+          rso(i,j,k) = gdt*rs(i,j,k) + zdt*rso(i,j,k) + cexp*a + ctot*(tabbc(1,j)*vb + tabbc(2,j)*vt)
         end do
       end do
     end do
@@ -112,60 +124,5 @@ contains
         end do
       end do
     end do
-  end subroutine cn_rhs_s
-  !
-  ! plane averages at cell centres: <s>, <ss>, <vs>, <us>, <ws>
-  subroutine scalar_profiles(u, v, w, s, prof)
-    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, s
-    real(rp), intent(out) :: prof(ny, nprof_s)
-    real(rp) :: loc(ny, nprof_s), s1, s2, s3, s4, s5
-    integer  :: i, j, k, ierr, nxl_, nzl_, ny_
-    nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    !$acc data create(loc)
-    !$acc parallel loop gang default(present) private(s1,s2,s3,s4,s5)
-    do j = 1, ny_
-      s1 = 0; s2 = 0; s3 = 0; s4 = 0; s5 = 0
-      !$acc loop vector collapse(2) reduction(+:s1,s2,s3,s4,s5)
-      do k = 1, nzl_
-        do i = 1, nxl_
-          s1 = s1 + s(i,j,k)
-          s2 = s2 + s(i,j,k)**2
-          s3 = s3 + 0.5_rp*(v(i,j,k)+v(i,j-1,k))*s(i,j,k)
-          s4 = s4 + 0.5_rp*(u(i,j,k)+u(i-1,j,k))*s(i,j,k)
-          s5 = s5 + 0.5_rp*(w(i,j,k)+w(i,j,k-1))*s(i,j,k)
-        end do
-      end do
-      loc(j,1) = s1; loc(j,2) = s2; loc(j,3) = s3; loc(j,4) = s4; loc(j,5) = s5
-    end do
-    !$acc update self(loc)
-    !$acc end data
-    call MPI_Allreduce(loc, prof, ny*nprof_s, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
-    prof = prof/(real(nx,rp)*real(nz,rp))
-  end subroutine scalar_profiles
-  !
-  ! 0.5 < (s - <s>)^2 >  (volume average, metric weighted)
-  function scalar_variance(s, hc, prof) result(e)
-    real(rp), intent(in) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), hc(jlo:jhi), prof(ny, nprof_s)
-    real(rp) :: e, g, vol, sm(ny), a
-    integer  :: i, j, k, ierr, nxl_, nzl_, ny_
-    nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    sm = prof(:,1)
-    a = 0._rp
-    !$acc data copyin(sm)
-    !$acc parallel loop collapse(3) default(present) reduction(+:a)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          a = a + hc(j)*(s(i,j,k)-sm(j))**2
-        end do
-      end do
-    end do
-    !$acc end data
-    call MPI_Allreduce(a, g, 1, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
-    vol = 0._rp
-    do j = 1, ny
-      vol = vol + hc(j)
-    end do
-    e = 0.5_rp*g/(vol*real(nx,rp)*real(nz,rp))
-  end function scalar_variance
+  end subroutine theta_rhs_s
 end module mod_scalar

@@ -63,7 +63,7 @@ endif
 
 SRC = src/mod_types.f90 src/mod_timer.f90 src/mod_param.f90 src/mod_decomp.F90 src/mod_grid.f90 \
       src/mod_fft.F90 src/mod_poisson.f90 src/mod_rhs.f90 src/mod_implicit.f90 src/mod_scalar.f90 \
-      src/mod_diag.f90 src/mod_io.f90
+      src/mod_diag.f90 src/mod_stats.f90 src/mod_io.f90
 OBJ := $(patsubst src/%,$(BUILDDIR)/%,$(SRC:.f90=.o))
 OBJ := $(OBJ:.F90=.o)
 TESTS := test_ops test_poisson test_energy test_conv
@@ -93,6 +93,7 @@ $(BUILDDIR)/mod_rhs.o:      $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o
 $(BUILDDIR)/mod_implicit.o: $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_scalar.o:   $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o
 $(BUILDDIR)/mod_diag.o:     $(BUILDDIR)/mod_decomp.o
+$(BUILDDIR)/mod_stats.o:    $(BUILDDIR)/mod_grid.o
 $(BUILDDIR)/mod_io.o:       $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/stag4dns.o:     $(OBJ)
 

@@ -1,7 +1,7 @@
 !-----------------------------------------------------------------------
 ! stag4dns -- simple named wall-clock timers
 !   call tic('name') / call toc('name')   (nesting allowed)
-!   call timer_report(nsteps)             (collective; prints table, writes timers.out)
+!   call timer_report(nsteps, comm, file) (collective; prints table, writes file)
 ! An "!$acc wait" before reading the clock makes GPU timings meaningful
 ! (all kernels and cuFFT run on the synchronous default queue).
 ! The overhead is a few microseconds per call; set timers_on = .false.
@@ -12,9 +12,10 @@ module mod_timer
   use mod_types
   implicit none
   private
-  public :: tic, toc, timer_report, timers_on
+  public :: tic, toc, timer_report, timers_on, timers_sync
   integer, parameter :: ntmax = 40
   logical :: timers_on = .true.
+  logical :: timers_sync = .true.   ! wait for the GPU before reading the clock
   integer :: nt = 0
   character(len=24) :: tname(ntmax)
   real(rp) :: ttot(ntmax) = 0, tstart(ntmax) = 0
@@ -39,7 +40,9 @@ contains
     integer :: n
     if (.not. timers_on) return
     n = tindex(name); if (n == 0) return
-    !$acc wait
+    if (timers_sync) then
+      !$acc wait
+    end if
     tstart(n) = MPI_Wtime()
   end subroutine tic
   !
@@ -48,14 +51,17 @@ contains
     integer :: n
     if (.not. timers_on) return
     n = tindex(name); if (n == 0) return
-    !$acc wait
+    if (timers_sync) then
+      !$acc wait
+    end if
     ttot(n) = ttot(n) + (MPI_Wtime() - tstart(n))
     ncall(n) = ncall(n) + 1
   end subroutine toc
   !
   ! min / avg / max over ranks; percentages relative to the timer 'step'
-  subroutine timer_report(nsteps, comm)
+  subroutine timer_report(nsteps, comm, fname)
     integer, intent(in) :: nsteps, comm
+    character(len=*), intent(in) :: fname
     real(rp) :: tmin(ntmax), tmax(ntmax), tavg(ntmax), tref
     integer :: n, ierr, myid, nproc, iu, nref
     call MPI_Comm_rank(comm, myid, ierr)
@@ -72,7 +78,7 @@ contains
     tref = 1._rp
     if (nref > 0) tref = max(tavg(nref), 1.e-30_rp)
     if (myid == 0) then
-      open(newunit=iu, file='timers.out', status='replace', action='write')
+      open(newunit=iu, file=fname, status='replace', action='write')
       call put(6); call put(iu)
       close(iu)
     end if

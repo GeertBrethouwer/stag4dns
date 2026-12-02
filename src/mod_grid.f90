@@ -1,9 +1,11 @@
 !-----------------------------------------------------------------------
 ! stag4dns -- grid, metrics and wall-normal (y) operator tables
 !
-! y is discretised in a uniform computational index space eta = j
-! (face f at eta = f, cell centre c at eta = c-1/2) mapped to physical
-! space by an analytic tanh stretching y = Y(eta).  The metric
+! y in [-1,1] (walls at y = -1, +1) is discretised in a uniform
+! computational index space eta = j (face f at eta = f, cell centre c at
+! eta = c-1/2) mapped to physical space by y = Y(eta): the faces are the
+! ny grid points of HiCHAN (grid_type 'tanh': y = tanh(alpha(xi-1/2))/
+! tanh(alpha/2), xi = f/(ny-1); 'uniform'; or 'file').  The metric
 ! h = dy/deta (= local grid spacing) multiplies the time derivative
 ! (Jacobian form), so the 4th-order Morinishi scheme carries over to the
 ! stretched direction with its conservation properties.
@@ -18,12 +20,12 @@
 !-----------------------------------------------------------------------
 module mod_grid
   use mod_types
-  use mod_param,  only: lx, ly, lz, gamma_y
+  use mod_param,  only: lx, lz, grid_type, grid_alpha, grid_file
   use mod_decomp, only: nx, ny, nz, jlo, jhi, abort_run
   implicit none
   private
   public :: dx, dz, yc, yf, hc, hf, lyu, lyu_bc, lyv, dvt, gpt, lyp, gw_bot, gw_top, &
-            lam_y_max, grid_init, grid_finalize, fdweights, kl_p, ku_p
+            lam_y_max, grid_init, grid_finalize, fdweights, kl_p, ku_p, build_scalar_op, interp_weights
   real(rp) :: dx, dz
   real(rp), allocatable :: yc(:), yf(:), hc(:), hf(:)            ! (jlo:jhi)
   real(rp), allocatable :: lyu(:,:), lyu_bc(:,:)  ! d2/dy2 at centres (u,w); bc(1/2,j): coeff. of bottom/top wall value
@@ -39,37 +41,92 @@ module mod_grid
   real(rp), allocatable :: gp_w(:,:),  dv_w(:,:),  gvc_w(:,:),  gvf_w(:,:)
 contains
   !
-  pure function ymap(eta) result(y)
-    real(rp), intent(in) :: eta
+  ! analytic grids: y and dy/dxi at xi = eta/ncell in [0,1] (also outside, for ghost cells)
+  pure function ymap(xi) result(y)
+    real(rp), intent(in) :: xi
     real(rp) :: y
-    if (gamma_y > 1.e-8_rp) then
-      y = 0.5_rp*ly*(1._rp + tanh(gamma_y*(2*eta-1._rp))/tanh(gamma_y))
+    if (trim(grid_type) == 'tanh') then
+      y = tanh(grid_alpha*(xi-0.5_rp))/tanh(0.5_rp*grid_alpha)
     else
-      y = ly*eta
+      y = -1._rp + 2._rp*xi
     end if
   end function ymap
   !
-  pure function dymap(eta) result(d)
-    real(rp), intent(in) :: eta
+  pure function dymap(xi) result(d)
+    real(rp), intent(in) :: xi
     real(rp) :: d
-    if (gamma_y > 1.e-8_rp) then
-      d = ly*gamma_y*(1._rp - tanh(gamma_y*(2*eta-1._rp))**2)/tanh(gamma_y)
+    if (trim(grid_type) == 'tanh') then
+      d = grid_alpha*(1._rp - tanh(grid_alpha*(xi-0.5_rp))**2)/tanh(0.5_rp*grid_alpha)
     else
-      d = ly
+      d = 2._rp
     end if
   end function dymap
   !
   subroutine grid_init()
-    integer :: j
+    integer :: j, iu, ios
+    real(rp), allocatable :: ye(:)
     dx = lx/nx
     dz = lz/nz
     allocate(yc(jlo:jhi), yf(jlo:jhi), hc(jlo:jhi), hf(jlo:jhi))
-    do j = jlo, jhi
-      yf(j) = ymap(real(j,rp)/ny);        hf(j) = dymap(real(j,rp)/ny)/ny
-      yc(j) = ymap((j-0.5_rp)/ny);        hc(j) = dymap((j-0.5_rp)/ny)/ny
-    end do
+    select case (trim(grid_type))
+    case ('tanh', 'uniform')
+      if (trim(grid_type) == 'tanh' .and. grid_alpha <= 0._rp) call abort_run('grid_alpha must be > 0')
+      do j = jlo, jhi
+        yf(j) = ymap(real(j,rp)/ny);        hf(j) = dymap(real(j,rp)/ny)/ny
+        yc(j) = ymap((j-0.5_rp)/ny);        hc(j) = dymap((j-0.5_rp)/ny)/ny
+      end do
+      yf(0) = -1._rp; yf(ny) = 1._rp
+    case ('file')
+      ! ny+1 points (HiCHAN's ny) in [-1,1]; ghost faces by polynomial extrapolation, centres and
+      ! metrics dy/deta from 6-point Fornberg stencils on the faces (5th-order accurate)
+      allocate(ye(-6:ny+6))
+      open(newunit=iu, file=trim(grid_file), status='old', action='read', iostat=ios)
+      if (ios /= 0) call abort_run('cannot open grid file '//trim(grid_file))
+      do j = 0, ny
+        read(iu,*,iostat=ios) ye(j)
+        if (ios /= 0) call abort_run('grid file too short')
+      end do
+      close(iu)
+      ye(0) = -1._rp; ye(ny) = 1._rp
+      do j = 0, ny-1
+        if (ye(j+1) <= ye(j)) call abort_run('grid points must be strictly increasing')
+      end do
+      do j = 1, 6
+        ye(-j)   = feval(real(-j,rp), 0, 5, 0)
+        ye(ny+j) = feval(real(ny+j,rp), ny-5, ny, 0)
+      end do
+      do j = jlo, jhi
+        yf(j) = ye(j); hf(j) = fnear(real(j,rp), 1)
+        yc(j) = fnear(j-0.5_rp, 0); hc(j) = fnear(j-0.5_rp, 1)
+      end do
+      deallocate(ye)
+    case default
+      call abort_run('unknown grid_type '//trim(grid_type))
+    end select
     call build_y_operators()
     !$acc enter data copyin(yc, yf, hc, hf, lyu, lyu_bc, lyv, dvt, gpt, lyp)
+  contains
+    ! value (m=0) or derivative (m=1) at eta from faces j0..j1 of ye
+    real(rp) function feval(eta, j0, j1, m)
+      real(rp), intent(in) :: eta
+      integer, intent(in) :: j0, j1, m
+      real(rp) :: x(0:j1-j0), c(0:j1-j0, 0:1)
+      integer :: q
+      do q = 0, j1-j0
+        x(q) = real(j0+q, rp)
+      end do
+      call fdweights(eta, x, j1-j0+1, 1, c)
+      feval = sum(c(:,m)*ye(j0:j1))
+    end function feval
+    ! 6 nearest faces (within the extended range)
+    real(rp) function fnear(eta, m)
+      real(rp), intent(in) :: eta
+      integer, intent(in) :: m
+      integer :: j0
+      j0 = nint(eta) - 3
+      j0 = max(-6, min(ny+1, j0))
+      fnear = feval(eta, j0, j0+5, m)
+    end function fnear
   end subroutine grid_init
   !
   subroutine grid_finalize()
@@ -273,4 +330,74 @@ contains
       if (abs(mm) > nbmax) call abort_run('y-operator bandwidth exceeds nbmax')
     end subroutine chk
   end subroutine build_y_operators
+  !
+  ! 4-point interpolation weights (physical y) from the nearest of the given nodes to target yt
+  subroutine interp_weights(yt, n, ynodes, idx, w)
+    real(rp), intent(in)  :: yt, ynodes(n)
+    integer,  intent(in)  :: n
+    integer,  intent(out) :: idx(4)
+    real(rp), intent(out) :: w(4)
+    logical  :: used(n)
+    real(rp) :: x(0:3), c(0:3,0:1), dmin, d
+    integer  :: k, q, qb
+    used = .false.
+    do k = 1, 4
+      dmin = huge(1._rp); qb = 1
+      do q = 1, n
+        if (used(q)) cycle
+        d = abs(ynodes(q) - yt)
+        if (d < dmin) then
+          dmin = d; qb = q
+        end if
+      end do
+      used(qb) = .true.; idx(k) = qb; x(k-1) = ynodes(qb)
+    end do
+    call fdweights(yt, x, 4, 1, c)
+    w(:) = c(:,0)
+  end subroutine interp_weights
+  !
+  ! wall-normal diffusion operator of a scalar with bottom/top boundary type 'D' (value) or
+  ! 'N' (gradient ds/dy):  (Ly s)(c) = sum_m tab(m,c) s(c+m) + tabbc(1,c)*bot + tabbc(2,c)*top
+  ! Ly = Dv o Gs, Gs at the faces: wall faces from the wall value ('D', one-sided stencil incl. the
+  ! wall node) or the given gradient ('N'); interior faces with the wall node of a 'D' wall in
+  ! the stencil, centre-only stencils next to an 'N' wall
+  subroutine build_scalar_op(bcb, bct, tab, tabbc)
+    character(len=1), intent(in) :: bcb, bct
+    real(rp), intent(out) :: tab(-nbmax:nbmax,1:ny), tabbc(2,1:ny)
+    integer  :: c, n, q, g, id, m
+    real(rp) :: a, b
+    character(len=1) :: bc
+    tab = 0; tabbc = 0
+    do c = 1, ny
+      do n = 1, 4
+        g = dv_id(n,c); a = dv_w(n,c)                ! face g
+        bc = bcb
+        if (g > ny/2) bc = bct
+        if (g == 0 .or. g == ny) then
+          if (bc == 'N') then                        ! prescribed gradient at the wall face
+            if (g == 0) tabbc(1,c) = tabbc(1,c) + a
+            if (g == ny) tabbc(2,c) = tabbc(2,c) + a
+            cycle
+          end if
+        end if
+        if (bc == 'D') then
+          do q = 1, 4
+            id = gvc_id(q,g); b = gvc_w(q,g)
+            if (id == ny+1) then
+              tabbc(1,c) = tabbc(1,c) + a*b
+            else if (id == ny+2) then
+              tabbc(2,c) = tabbc(2,c) + a*b
+            else
+              m = id - c; tab(m,c) = tab(m,c) + a*b
+            end if
+          end do
+        else
+          do q = 1, 4
+            id = gp_id(q,g); b = gp_w(q,g)
+            m = id - c; tab(m,c) = tab(m,c) + a*b
+          end do
+        end if
+      end do
+    end do
+  end subroutine build_scalar_op
 end module mod_grid

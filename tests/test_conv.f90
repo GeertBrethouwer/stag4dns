@@ -9,22 +9,24 @@
 program test_conv
   use mpi
   use mod_types
-  use mod_param, only: lx, ly, lz, gamma_y
+  use mod_param, only: lx, lz, grid_type, grid_alpha
   use mod_decomp
   use mod_grid
   use mod_rhs
   use mod_scalar
   implicit none
+  real(rp), parameter :: ly = 2._rp   ! wall distance; tests use y in [0,2] (yc, yf shifted by +1)
   integer :: ierr, it, nn
   integer, parameter :: nres = 3
   integer :: ns(nres) = [16, 32, 64]
   real(rp) :: eci(3,nres), ecg(3,nres), evi(3,nres), esc(3,nres)
   call MPI_Init(ierr)
-  lx = 2*pi; ly = 2; lz = 2*pi; gamma_y = 1.5_rp
+  lx = 2*pi; lz = 2*pi; grid_type = 'tanh'; grid_alpha = 3.0_rp
   do it = 1, nres
     nn = ns(it)
     call decomp_init(nn, nn, nn, 1, 1)
     call grid_init()
+    yc = yc + 1._rp; yf = yf + 1._rp   ! test functions are written for y in [0, 2]
     call run_case(eci(:,it), ecg(:,it), evi(:,it), esc(:,it))
     call grid_finalize()
     call decomp_finalize()
@@ -127,9 +129,9 @@ contains
       end do
     end do
     !$acc enter data copyin(sc) create(rs1, rs2)
-    call update_bcs_s(sc, 0._rp, 1._rp)
-    call scalar_rhs(u, v, w, sc, rs1, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp)
-    call scalar_rhs(u, v, w, sc, rs2, hc, lyu, lyu_bc, dx, dz, 1._rp, 0._rp, 0._rp, 1._rp, 1._rp)
+    call update_bcs_s(sc, 'D', 'D', 0._rp, 1._rp, yc)
+    call scalar_rhs(u, v, w, sc, rs1, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp)
+    call scalar_rhs(u, v, w, sc, rs2, hc, lyu, lyu_bc, dx, dz, 1._rp, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp)
     !$acc update self(rs1, rs2)
     escal = 0
     do k = 1, nz

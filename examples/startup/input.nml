@@ -1,9 +1,21 @@
-! Laminar channel start-up from rest (constant pressure gradient) at a time step
-! ~500x above the explicit wall-normal diffusion limit: tests the implicit scheme.
-! Exact: u = F/(2nu) y(L-y) - sum_{n odd} 4 F L^2/(nu pi^3 n^3) sin(n pi y/L) exp(-nu (n pi/L)^2 t)
-&dns
- nx=8, ny=64, nz=8, lx=10.0, ly=2.0, lz=10.0, gamma_y=1.8,
- visc=0.1, forcing='cpg', bforce=0.2, init_type='zero', noise=0.0,
- implicit_y=.true., dt_fixed=0.1, nsteps=100000000, tend=0.99999,
- nlog=100000, nstat=1, tstat_start=0.9999, nrestart=100000000
+!======================================================================================================
+!  Laminar channel start-up from rest by a constant pressure gradient, Re = 10, -dp/dx = 0.2, implicit
+!  viscous terms (Crank-Nicolson) at dt = 0.1, about 500 times the explicit limit of this grid.
+!  Exact: U = re*dpdx/2 (1-y^2) - sum_{n odd} 16 re dpdx/(n pi)^3 sin(n pi (1+y)/2) exp(-(n pi/2)^2 t/re)
+!  python3 check.py compares data/stats.dat at t = 1 with it.
+!======================================================================================================
+&grid
+  nx = 8, nz = 8, ny = 65, lx = 10.0, lz = 10.0, grid_type = 'tanh', grid_alpha = 3.6
+/
+&physics
+  re = 10., forcing = 'cpg', dpdx = 0.2, visc_theta = 0.5
+/
+&time
+  nstep = 1000000, tmax = 1.0, fixed_dt = .true., dt = 0.1
+/
+&init
+  init_type = 'zero'
+/
+&output
+  iout_log = 1, iout_stats = 1, iout_save_stats = 1000000, iout_restart = 0, tstats_start = 0.95
 /
