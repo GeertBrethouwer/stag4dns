@@ -1,42 +1,58 @@
 #!/bin/bash
 #
 # stag4dns on NSC Arrhenius (GPU nodes: 4 x NVIDIA GH200 each), one MPI rank per GPU.
-# Build and run settings follow HiCHAN (github.com/GeertBrethouwer/hichan, examples/arrhenius_job.sh).
-# Check the account, partition and module names with the NSC/NAISS documentation (`module avail buildenv`,
-# `sinfo`): the values below are placeholders/assumptions.
+# Modelled on the HiCHAN job script that runs on Arrhenius (same module, MPI and NCCL settings, srun line).
 #
-# Get the code once (login node):   git clone https://github.com/GeertBrethouwer/stag4dns.git $HOME/stag4dns
-# Then put input.nml in a run directory and submit from there:   sbatch $HOME/stag4dns/examples/arrhenius_job.sh
-#
-# The job builds stag4dns itself, on the GPU node: the login nodes are x86_64, the GH200 nodes aarch64, and the
-# executable runs only on the processor type it was built for. make rebuilds only what changed (also after a
-# git pull) and everything if the last build was made on another processor type (build/.arch); a lock file
-# keeps jobs that start at the same time from building at once.
+# Get the code once (login node):  git clone https://github.com/GeertBrethouwer/stag4dns.git $HOME/stag4dns
+# Put input.nml in a run directory and submit from there, with your project:
+#   sbatch -A <your-project> $HOME/stag4dns/examples/arrhenius_job.sh
+# (or set the project below). The output is in slurm-<jobid>.out, the build log in build.log.
 #
 #SBATCH -J stag4dns
-#SBATCH -A naiss20XX-X-XX          # your project
+##SBATCH -A naiss20XX-X-XX-gpu     # your project (or sbatch -A ...)
+#SBATCH -p gpu                     # GPU partition
 #SBATCH -N 1                       # nodes
 #SBATCH --ntasks-per-node=4        # one rank per GH200
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=72         # one Grace CPU (72 cores) per rank
-#SBATCH -t 24:00:00
-##SBATCH -p gpu                    # GPU partition name on Arrhenius (check with sinfo)
+#SBATCH -t 04:00:00
 
-S4=${S4:-$HOME/stag4dns}           # the stag4dns repository
+module load GPU/buildenv-nvhpc/25.9-cu13.0
 
-# module, MPI settings (incl. the single-node workaround for Open MPI's OFI components)
-source $S4/examples/arrhenius_env.sh
+S4=${S4:-$HOME/stag4dns}                             # the stag4dns repository
+export OMP_NUM_THREADS=1
+# GPU-aware MPI: stag4dns calls MPI (halo exchanges, MPI_Alltoall transposes) directly on GPU buffers
+export MPICH_GPU_SUPPORT_ENABLED=1                   # Cray MPICH
+export UCX_MEMTYPE_CACHE=n                           # Open MPI / UCX
+export NCCL_DEBUG=WARN
+# NCCL network, as in the HiCHAN script: stag4dns does not call NCCL itself, but Open MPI may use it for
+# collectives on GPU buffers. The site sets NCCL_NET_PLUGIN/NCCL_NET in every task after srun has copied
+# this environment, so a different choice is given on the srun line (NCCL_TASK_ENV):
+# - one node: the site's libfabric (OFI) NCCL plugin fails -> NCCL_NET_PLUGIN=none NCCL_NET=Socket
+# - several nodes: the site's settings (Socket would be very slow between the nodes)
+NNODES=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-1}}
+if [ "$NNODES" -eq 1 ]; then
+  NCCL_TASK_ENV="NCCL_NET_PLUGIN=none NCCL_NET=Socket"
+else
+  NCCL_TASK_ENV=""
+fi
+echo "$NNODES node(s); set in every task: ${NCCL_TASK_ENV:-(nothing, site NCCL settings)}"
 
-# ---- build on this node
-cd $S4 || exit 1
-flock $S4/.build.lock make -j 16 CONFIG=configs/arrhenius.mk > $SLURM_SUBMIT_DIR/build.log 2>&1 \
-  || { echo "building stag4dns FAILED, see build.log"; tail -30 $SLURM_SUBMIT_DIR/build.log; exit 1; }
-echo "stag4dns built for $(cat $S4/build/.arch | cut -d' ' -f1) (build.log)"
+# ---- build on this node (aarch64; the login nodes are x86_64). Nothing is done if stag4dns is up to date;
+# after a git pull only the changed files are compiled; everything if the last build was for another
+# processor type (build/.arch). To build beforehand instead, in an interactive allocation on a GPU node:
+#   source $S4/examples/arrhenius_env.sh && make -C $S4 CONFIG=configs/arrhenius.mk
+if ! (cd $S4 && make -j 16 CONFIG=configs/arrhenius.mk) > $SLURM_SUBMIT_DIR/build.log 2>&1; then
+  echo "building stag4dns FAILED (build.log):"; tail -30 $SLURM_SUBMIT_DIR/build.log; exit 1
+fi
+echo "stag4dns: $(cut -d' ' -f1 $S4/build/.arch) build in $S4 (build.log)"
 
-# ---- run
 cd $SLURM_SUBMIT_DIR
-# The NVIDIA HPC SDK MPI (Open MPI/HPC-X) needs PMIx; without --mpi=pmix the tasks start as independent
-# singletons that all use GPU 0. stag4dns prints the GPU of every rank at start-up and warns if two share one.
-srun --mpi=pmix $S4/stag4dns
-# if Slurm does not give each task its own GPU:
-#   srun --mpi=pmix --gpus-per-task=1 --gpu-bind=single:1 $S4/stag4dns
+# The MPI of the NVIDIA HPC SDK (Open MPI/HPC-X) needs PMIx: with a plain srun the tasks start as independent
+# singletons that all use GPU 0. stag4dns prints the GPU of every rank at start-up; every rank must use a
+# different GPU (otherwise a WARNING is printed).
+srun --mpi=pmix env $NCCL_TASK_ENV $S4/stag4dns
+# if Slurm does not give each task its own GPU (or the ranks end up on the same GPU), bind explicitly:
+#   srun --mpi=pmix --gpus-per-task=1 --gpu-bind=single:1 env $NCCL_TASK_ENV $S4/stag4dns
+# if MPI_Init crashes in fi_fabric (libfabric) on ONE node, as in interactive steps: add
+#   export OMPI_MCA_btl=^ofi OMPI_MCA_mtl=^ofi        (one node only; between nodes MPI needs OFI)
