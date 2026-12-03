@@ -29,7 +29,7 @@ contains
   subroutine poisson_init()
     integer :: m, kk
     real(rp) :: th
-    allocate(px(nx,nyx,nzl), pz(nxl,nyz,nz), band_wk(nxl,nbmax,ny,nzl), lamx(nx), lamz(nz))
+    allocate(px(nx,nyx,nzl), pz(nz,nxl,nyz), band_wk(nxl,nbmax,ny,nzl), lamx(nx), lamz(nz))
     px = 0; pz = 0; band_wk = 0
     do m = 0, nx-1
       kk = min(m, nx-m); th = 2*pi*kk/nx
@@ -53,17 +53,17 @@ contains
   subroutine poisson_solve(py)
     real(rp), intent(inout) :: py(nxl, ny, nzl)
     call tic('poisson:transpose'); call transpose_y_to_x(py, px); call toc('poisson:transpose')
-    call tic('poisson:fft');       call fft_x_fwd(px);            call toc('poisson:fft')
+    call tic('poisson:fft_x');     call fft_x_fwd(px);            call toc('poisson:fft_x')
     call tic('poisson:transpose'); call transpose_x_to_y(px, py)
                                    call transpose_y_to_z(py, pz); call toc('poisson:transpose')
-    call tic('poisson:fft');       call fft_z_fwd(pz);            call toc('poisson:fft')
+    call tic('poisson:fft_z');     call fft_z_fwd(pz);            call toc('poisson:fft_z')
     call tic('poisson:transpose'); call transpose_z_to_y(pz, py); call toc('poisson:transpose')
     call tic('poisson:band_solve');call band_solve(py);           call toc('poisson:band_solve')
     call tic('poisson:transpose'); call transpose_y_to_z(py, pz); call toc('poisson:transpose')
-    call tic('poisson:fft');       call fft_z_bwd(pz);            call toc('poisson:fft')
+    call tic('poisson:fft_z');     call fft_z_bwd(pz);            call toc('poisson:fft_z')
     call tic('poisson:transpose'); call transpose_z_to_y(pz, py)
                                    call transpose_y_to_x(py, px); call toc('poisson:transpose')
-    call tic('poisson:fft');       call fft_x_bwd(px);            call toc('poisson:fft')
+    call tic('poisson:fft_x');     call fft_x_bwd(px);            call toc('poisson:fft_x')
     call tic('poisson:transpose'); call transpose_x_to_y(px, py); call toc('poisson:transpose')
   end subroutine poisson_solve
   !

@@ -7,7 +7,8 @@
 !
 !   y-pencil : (nxl, ny , nzl)   nxl = nx/p1, nzl = nz/p2
 !   x-pencil : (nx , nyx, nzl)   nyx = ny/p1   (transpose inside comm_x)
-!   z-pencil : (nxl, nyz, nz )   nyz = ny/p2   (transpose inside comm_z)
+!   z-pencil : (nz, nxl, nyz)    nyz = ny/p2   (transpose inside comm_z; z fastest,
+!                                for contiguous z-FFTs)
 !
 ! All buffers are device resident.  The transposes (all-to-all inside comm_x /
 ! comm_z) and halo exchanges (send/receive) between ranks use NCCL in the GPU
@@ -513,39 +514,42 @@ contains
   ! transposes y-pencil <-> z-pencil (inside comm_z, size p2)
   !---------------------------------------------------------------------
   subroutine transpose_y_to_z(ay, az)
+    ! z-pencil stored with z fastest: az(nz, nxl, nyz)
     real(rp), intent(in)  :: ay(nxl, ny, nzl)
-    real(rp), intent(out) :: az(nxl, nyz, nz)
-    integer :: i, jj, k, r, blk, ierr, nxl_, nyz_, nzl_
+    real(rp), intent(out) :: az(nz, nxl, nyz)
+    integer :: i, jj, k, r, blk, nxl_, nyz_, nzl_
     nxl_ = nxl; nyz_ = nyz; nzl_ = nzl
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
-      do k = 1, nzl_
-        do jj = 1, nyz_
-          do i = 1, nxl_
-            az(i, jj, k) = ay(i, jj, k)
+      do jj = 1, nyz_
+        do i = 1, nxl_
+          do k = 1, nzl_
+            az(k, i, jj) = ay(i, jj, k)
           end do
         end do
       end do
       return
     end if
     blk = nxl*nyz*nzl
+    ! pack: block r holds the rows r*nyz+1 .. (r+1)*nyz in the order (k, i, jj) of the receiving z-pencil
     !$acc parallel loop collapse(4) default(present)
     do r = 0, p2-1
-      do k = 1, nzl_
-        do jj = 1, nyz_
-          do i = 1, nxl_
-            tbuf_s(r*blk + i + nxl_*((jj-1) + nyz_*(k-1))) = ay(i, r*nyz_+jj, k)
+      do jj = 1, nyz_
+        do i = 1, nxl_
+          do k = 1, nzl_
+            tbuf_s(r*blk + k + nzl_*((i-1) + nxl_*(jj-1))) = ay(i, r*nyz_+jj, k)
           end do
         end do
       end do
     end do
     call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+    ! unpack: block r is the z-range r*nzl+1 .. (r+1)*nzl (contiguous in z)
     !$acc parallel loop collapse(4) default(present)
-    do r = 0, p2-1
-      do k = 1, nzl_
-        do jj = 1, nyz_
-          do i = 1, nxl_
-            az(i, jj, r*nzl_+k) = tbuf_r(r*blk + i + nxl_*((jj-1) + nyz_*(k-1)))
+    do jj = 1, nyz_
+      do i = 1, nxl_
+        do r = 0, p2-1
+          do k = 1, nzl_
+            az(r*nzl_+k, i, jj) = tbuf_r(r*blk + k + nzl_*((i-1) + nxl_*(jj-1)))
           end do
         end do
       end do
@@ -553,16 +557,16 @@ contains
   end subroutine transpose_y_to_z
   !
   subroutine transpose_z_to_y(az, ay)
-    real(rp), intent(in)  :: az(nxl, nyz, nz)
+    real(rp), intent(in)  :: az(nz, nxl, nyz)
     real(rp), intent(out) :: ay(nxl, ny, nzl)
-    integer :: i, jj, k, r, blk, ierr, nxl_, nyz_, nzl_
+    integer :: i, jj, k, r, blk, nxl_, nyz_, nzl_
     nxl_ = nxl; nyz_ = nyz; nzl_ = nzl
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
       do k = 1, nzl_
         do jj = 1, nyz_
           do i = 1, nxl_
-            ay(i, jj, k) = az(i, jj, k)
+            ay(i, jj, k) = az(k, i, jj)
           end do
         end do
       end do
@@ -570,11 +574,11 @@ contains
     end if
     blk = nxl*nyz*nzl
     !$acc parallel loop collapse(4) default(present)
-    do r = 0, p2-1
-      do k = 1, nzl_
-        do jj = 1, nyz_
-          do i = 1, nxl_
-            tbuf_s(r*blk + i + nxl_*((jj-1) + nyz_*(k-1))) = az(i, jj, r*nzl_+k)
+    do jj = 1, nyz_
+      do i = 1, nxl_
+        do r = 0, p2-1
+          do k = 1, nzl_
+            tbuf_s(r*blk + k + nzl_*((i-1) + nxl_*(jj-1))) = az(r*nzl_+k, i, jj)
           end do
         end do
       end do
@@ -585,7 +589,7 @@ contains
       do k = 1, nzl_
         do jj = 1, nyz_
           do i = 1, nxl_
-            ay(i, r*nyz_+jj, k) = tbuf_r(r*blk + i + nxl_*((jj-1) + nyz_*(k-1)))
+            ay(i, r*nyz_+jj, k) = tbuf_r(r*blk + k + nzl_*((i-1) + nxl_*(jj-1)))
           end do
         end do
       end do

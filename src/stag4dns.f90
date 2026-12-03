@@ -175,14 +175,12 @@ program stag4dns
       call tic('rk_update')
       if (visc_theta > 0._rp) then
         ctot = beta*dtc*visc; cexp = (1._rp-visc_theta)*ctot; cimp = visc_theta*ctot
+        ! incremental pressure correction: the old pressure gradient is subtracted in the predictor (cn_rhs)
         call cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, rk_gam(s)*dtc, rk_zet(s)*dtc, &
-                    cexp, ctot, uwall_bot, uwall_top)
+                    cexp, ctot, uwall_bot, uwall_top, p, gpt, dx, dz, beta*dtc)
         call toc('rk_update')
-        ! incremental pressure correction: old pressure gradient in the predictor
         call tic('implicit_y')
-        call correct_vel(u, v, w, p, gpt, dx, dz, beta*dtc)
-        call helmholtz_y(u, lyu, 1, ny, 1, ny,   cimp, band_wk)
-        call helmholtz_y(w, lyu, 1, ny, 1, ny,   cimp, band_wk)
+        call helmholtz_y2(u, w, lyu, 1, ny, 1, ny, cimp, band_wk)   ! u and w: same operator, one factorisation
         call helmholtz_y(v, lyv, 0, ny, 1, ny-1, cimp, band_wk)
         call toc('implicit_y')
       else

@@ -1,6 +1,8 @@
 !-----------------------------------------------------------------------
 ! stag4dns -- real-to-real ("half-complex") FFTs in x (x-pencil) and z
-! (z-pencil).  Half-complex layout (FFTW R2HC convention):
+! (z-pencil).  The z-pencil is stored with z fastest, pz(nz, nxl, nyz)
+! (written in this order by the transposes), so that both transforms are
+! contiguous batches.  Half-complex layout (FFTW R2HC convention):
 !   a(1)       = Re c_0
 !   a(m+1)     = Re c_m      m = 1..n/2
 !   a(n-m+1)   = Im c_m      m = 1..n/2-1
@@ -33,19 +35,19 @@ module mod_fft
 contains
   !
   subroutine fft_init(px, pz)
-    real(rp), intent(inout) :: px(nx, nyx, nzl), pz(nxl, nyz, nz)
+    real(rp), intent(inout) :: px(nx, nyx, nzl), pz(nz, nxl, nyz)
 #ifdef _GPU
     integer :: istat, nb
     integer(acc_handle_kind) :: istream
-    allocate(cxb(nx/2+1, nyx, nzl), czb(nxl, nyz, nz/2+1))
+    allocate(cxb(nx/2+1, nyx, nzl), czb(nz/2+1, nxl, nyz))
     !$acc enter data create(cxb, czb)
     ! x: contiguous transforms, batch = nyx*nzl
     istat = cufftPlanMany(pxf, 1, [nx], [nx], 1, nx, [nx/2+1], 1, nx/2+1, CUFFT_D2Z, nyx*nzl)
     istat = istat + cufftPlanMany(pxb, 1, [nx], [nx/2+1], 1, nx/2+1, [nx], 1, nx, CUFFT_Z2D, nyx*nzl)
-    ! z: strided transforms (stride nxl*nyz), batch = nxl*nyz
+    ! z: contiguous transforms (z fastest), batch = nxl*nyz
     nb = nxl*nyz
-    istat = istat + cufftPlanMany(pzf, 1, [nz], [nz], nb, 1, [nz/2+1], nb, 1, CUFFT_D2Z, nb)
-    istat = istat + cufftPlanMany(pzb, 1, [nz], [nz/2+1], nb, 1, [nz], nb, 1, CUFFT_Z2D, nb)
+    istat = istat + cufftPlanMany(pzf, 1, [nz], [nz], 1, nz, [nz/2+1], 1, nz/2+1, CUFFT_D2Z, nb)
+    istat = istat + cufftPlanMany(pzb, 1, [nz], [nz/2+1], 1, nz/2+1, [nz], 1, nz, CUFFT_Z2D, nb)
     ! all OpenACC kernels run on the synchronous queue: cuFFT uses the same CUDA stream
     istream = acc_get_cuda_stream(acc_async_sync)
     istat = istat + cufftSetStream(pxf, istream)
@@ -56,8 +58,8 @@ contains
 #else
     pxf = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_R2HC], FFTW_ESTIMATE)
     pxb = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_HC2R], FFTW_ESTIMATE)
-    pzf = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], nxl*nyz, 1, pz, [nz], nxl*nyz, 1, [FFTW_R2HC], FFTW_ESTIMATE)
-    pzb = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], nxl*nyz, 1, pz, [nz], nxl*nyz, 1, [FFTW_HC2R], FFTW_ESTIMATE)
+    pzf = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], 1, nz, pz, [nz], 1, nz, [FFTW_R2HC], FFTW_ESTIMATE)
+    pzb = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], 1, nz, pz, [nz], 1, nz, [FFTW_HC2R], FFTW_ESTIMATE)
 #endif
   end subroutine fft_init
   !
@@ -129,7 +131,7 @@ contains
   end subroutine fft_x_bwd
   !
   subroutine fft_z_fwd(pz)
-    real(rp), intent(inout) :: pz(nxl, nyz, nz)
+    real(rp), intent(inout) :: pz(nz, nxl, nyz)
 #ifdef _GPU
     integer :: istat, i, j, k, m, n
     n = nz
@@ -137,14 +139,14 @@ contains
     istat = cufftExecD2Z(pzf, pz, czb)
     !$acc end host_data
     !$acc parallel loop collapse(3) default(present)
-    do k = 1, n
-      do j = 1, nyz
-        do i = 1, nxl
+    do j = 1, nyz
+      do i = 1, nxl
+        do k = 1, n
           m = k-1
           if (m <= n/2) then
-            pz(i,j,k) = real(czb(i,j,m+1), rp)
+            pz(k,i,j) = real(czb(m+1,i,j), rp)
           else
-            pz(i,j,k) = aimag(czb(i,j,n-m+1))
+            pz(k,i,j) = aimag(czb(n-m+1,i,j))
           end if
         end do
       end do
@@ -155,22 +157,22 @@ contains
   end subroutine fft_z_fwd
   !
   subroutine fft_z_bwd(pz)
-    real(rp), intent(inout) :: pz(nxl, nyz, nz)
+    real(rp), intent(inout) :: pz(nz, nxl, nyz)
 #ifdef _GPU
     integer :: istat, i, j, m, n
     real(rp) :: re, im
     n = nz
     !$acc parallel loop collapse(3) default(present) private(re, im)
-    do m = 0, n/2
-      do j = 1, nyz
-        do i = 1, nxl
-          re = pz(i,j,m+1)
+    do j = 1, nyz
+      do i = 1, nxl
+        do m = 0, n/2
+          re = pz(m+1,i,j)
           if (m == 0 .or. m == n/2) then
             im = 0._rp
           else
-            im = pz(i,j,n-m+1)
+            im = pz(n-m+1,i,j)
           end if
-          czb(i,j,m+1) = cmplx(re, im, rp)
+          czb(m+1,i,j) = cmplx(re, im, rp)
         end do
       end do
     end do

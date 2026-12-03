@@ -205,13 +205,21 @@ measured on Arrhenius.
 
 ## Performance notes for Arrhenius (GH200)
 
-- One MPI rank per GPU. Ranks pick their GPU round-robin by node-local rank.
-- Prefer `p1 = 1` or small `p1`. With `p1 = 1` the x↔y transposes are local copies, and only the z-direction needs all-to-alls. Keep `p1` within a node (4 GPUs, NVLink) if needed.
-- Memory: about 20 full 3D real64 arrays. That is 10 velocity/pressure/RHS fields with halos, plus Poisson and transpose buffers, the band-solve workspace and the cuFFT complex buffers. This is roughly 160 bytes per grid point, or about 5e8 points per 96 GB GPU (about 2e9 per node).
-- Expected cost split (from the CPU timers): the RHS kernel is about 35 % of a step, the projection about 50 %. On GPU, the band solve (one thread per (k_x, k_z), sequential in y) and the transposes will dominate at scale. Measure with `timers.out`.
-- Possible optimisations:
-  - asynchronous halo exchange overlapped with interior RHS work
-  - cuDecomp/NCCL transposes
+Measured on one node (4 GH200), 2048 × 321 × 1536 points, no scalars, before the changes below:
+
+| | explicit | θ = ½ (`visc_theta = 0.5`) |
+|---|---|---|
+| time per step | 0.47 s | 0.61 s |
+| Δt | 1.46e-3 (viscous limit) | 2.45e-3 on average (advective limit, cfl = 1.35, Re_τ ≈ 700–780) |
+| wall time per time unit h/U_b | 321 s | 249 s |
+
+Share of a step with θ = ½: projection 49 % (NCCL transposes 24 %, FFTs 14 %), implicit y-solves 19 %, momentum RHS 18 %, RK update 10 %. The transposes run at about 120 GB/s per GPU over NVLink (NCCL); with GPU-aware MPI on one node (OFI off) they ran at about 1.3 GB/s.
+
+- One MPI rank per GPU. Prefer `p1 = 1`: the x-transposes are then local copies; the number of GPUs must be such that `nx/p1`, `nz/p2`, `(ny-1)/p1`, `(ny-1)/p2` are integers (powers of two for the usual grids).
+- Memory: about 23 full 3D real64 arrays plus cuFFT work space, about 185–200 B per grid point (2048 × 321 × 1536: about 47 GB per GPU on 4 GPUs).
+- `rk_stages = 4` with `cfl = 2.2` (the same fraction of its stability limit √8 as `cfl = 1.35` of √3): 4/3 of the work per step, 1.63 × larger Δt; verified on the TS wave (same accuracy), expected about 18 % less wall time per time unit when the advective limit sets Δt.
+- Since these measurements: the z-pencil is stored with z fastest (contiguous z-FFTs instead of strided ones; the timers now show `poisson:fft_x` and `poisson:fft_z` separately), u and w share one factorisation in the implicit y-solves, and the old pressure gradient of the incremental projection is applied in the right-hand-side kernel (one pass over u, v, w less per stage).
+- Next candidates: the momentum RHS kernel (about 37 ms per evaluation per GPU, roughly 3–4 × above what its memory traffic needs: profile with Nsight Compute first), single-precision transposes (`transpose_prec`).
 
 ## Limitations and possible extensions
 
