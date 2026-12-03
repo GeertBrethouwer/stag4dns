@@ -5,6 +5,10 @@
 #   module load GPU/buildenv-nvhpc/25.9-cu13.0     # NVIDIA HPC SDK + CUDA-aware MPI; check `module avail buildenv`
 #   make CONFIG=configs/arrhenius.mk
 #
+# Build ON A GPU NODE (aarch64): the login nodes are x86_64, and -tp=neoverse-v2 / the executable are for the
+# Grace CPU. examples/arrhenius_job.sh runs make itself on the node; by hand: an interactive allocation
+#   salloc -A <project> -p <gpu-partition> -N 1 --gpus-per-node=1 -t 00:30:00;  srun --pty bash
+#
 # mpifort is the Open MPI (HPC-X) wrapper of the NVIDIA HPC SDK around nvfortran.
 # Run with srun --mpi=pmix, one rank per GPU (examples/arrhenius_job.sh).
 #

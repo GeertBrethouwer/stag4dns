@@ -72,18 +72,27 @@ Requirements: MPI with Fortran `use mpi`. On CPU: FFTW3 (`fftw3.f03`). On GPU: N
 
 ### NSC Arrhenius (GH200)
 
-The build environment is the one used for HiCHAN (github.com/GeertBrethouwer/hichan, `configs/arrhenius.mk`): the NVIDIA HPC SDK module and its `mpifort` (Open MPI/HPC-X around nvfortran). That is not the Cray `ftn` wrapper.
+The build environment is the one used for HiCHAN (github.com/GeertBrethouwer/hichan, `configs/arrhenius.mk`): the NVIDIA HPC SDK module and its `mpifort` (Open MPI/HPC-X around nvfortran). That is not the Cray `ftn` wrapper. The repository is public:
 
 ```bash
-module load GPU/buildenv-nvhpc/25.9-cu13.0
+git clone https://github.com/GeertBrethouwer/stag4dns.git $HOME/stag4dns
+```
+
+**Build on a GPU node.** The login nodes are x86_64 and the GH200 nodes aarch64; the executable (and `-tp=neoverse-v2`) is for the Grace CPU. `examples/arrhenius_job.sh` builds the code itself on the node before running (`make` rebuilds only what changed, and everything if the previous build was for another processor type, recorded in `build/.arch`). By hand, in an interactive allocation:
+
+```bash
+salloc -A <project> -p <gpu-partition> -N 1 --gpus-per-node=1 -t 00:30:00
 ```
 ```bash
-make CONFIG=configs/arrhenius.mk
+srun --pty bash
+```
+```bash
+source $HOME/stag4dns/examples/arrhenius_env.sh && make -C $HOME/stag4dns CONFIG=configs/arrhenius.mk
 ```
 
-This compiles with `mpifort -O3 -fast -tp=neoverse-v2 -cpp -acc -cuda -gpu=cc90 -D_GPU -module build` and links `-cudalib=cufft`. `-tp=neoverse-v2` targets the Grace CPU for host code. Check the module name with `module avail buildenv`. Unlike HiCHAN no cuDecomp is needed: stag4dns does its own transposes with CUDA-aware MPI on device buffers.
+This compiles with `mpifort -O3 -fast -tp=neoverse-v2 -cpp -acc -cuda -gpu=cc90 -D_GPU -module build` and links `-cudalib=cufft`. Unlike HiCHAN no cuDecomp is needed: stag4dns does its own transposes with CUDA-aware MPI on device buffers.
 
-Run with `examples/arrhenius_job.sh`: one rank per GPU, `srun --mpi=pmix`, `UCX_MEMTYPE_CACHE=n`, and Open MPI's OFI components disabled for single-node jobs, following HiCHAN's Arrhenius experience. At start-up stag4dns prints the GPU of every rank and warns if two ranks share one. Without `--mpi=pmix` the ranks start as singletons that all use GPU 0.
+**Run** with `examples/arrhenius_job.sh` (copy it next to `input.nml`, set account and partition), or interactively after `source examples/arrhenius_env.sh`, with `srun --mpi=pmix`. `arrhenius_env.sh` loads the module and sets `UCX_MEMTYPE_CACHE=n` and, for single-node runs, `OMPI_MCA_btl=^ofi` and `OMPI_MCA_mtl=^ofi`: without them Open MPI's libfabric components crash in `MPI_Init` on one node (segmentation fault in `fi_fabric`), as HiCHAN found. At start-up stag4dns prints the GPU of every rank and warns if two ranks share one. Without `--mpi=pmix` the ranks start as singletons that all use GPU 0.
 
 ## Run
 

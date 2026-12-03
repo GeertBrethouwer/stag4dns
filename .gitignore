@@ -18,3 +18,4 @@ timers.out
 tswave.dat
 scmode.dat
 ops_ny64.txt
+.build.lock

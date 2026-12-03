@@ -11,6 +11,10 @@
 #
 # Machine settings can be put in a file and passed with CONFIG=... (as in HiCHAN).
 #
+# The executable runs only on the processor type it was built for (NSC Arrhenius: x86_64 login nodes,
+# aarch64 GH200 nodes). The processor type and the compiler settings are recorded in build/.arch; when
+# they change (e.g. make run on a GPU node after a build on the login node) everything is rebuilt.
+#
 CONFIG ?=
 ifneq ($(strip $(CONFIG)),)
 include $(CONFIG)
@@ -68,18 +72,25 @@ OBJ := $(patsubst src/%,$(BUILDDIR)/%,$(SRC:.f90=.o))
 OBJ := $(OBJ:.F90=.o)
 TESTS := test_ops test_poisson test_energy test_conv
 
-.PHONY: all clean tests
+.PHONY: all clean tests FORCE
 all: stag4dns
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
+# processor type + compiler settings of the build (rebuild everything when they change)
+STAMP := $(BUILDDIR)/.arch
+STAMPTXT := $(shell uname -m) $(FC) $(FFLAGS) $(DEFINES) $(LIBS)
+$(STAMP): FORCE | $(BUILDDIR)
+	@echo '$(STAMPTXT)' | cmp -s - $@ || echo '$(STAMPTXT)' > $@
+FORCE:
+
 # sources are compiled in the order of SRC (module dependencies)
-$(BUILDDIR)/%.o: src/%.f90 | $(BUILDDIR)
+$(BUILDDIR)/%.o: src/%.f90 $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
-$(BUILDDIR)/%.o: src/%.F90 | $(BUILDDIR)
+$(BUILDDIR)/%.o: src/%.F90 $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
-$(BUILDDIR)/%.o: tests/%.f90 $(OBJ) | $(BUILDDIR)
+$(BUILDDIR)/%.o: tests/%.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 # module dependencies
@@ -100,7 +111,7 @@ $(BUILDDIR)/stag4dns.o:     $(OBJ)
 stag4dns: $(OBJ) $(BUILDDIR)/stag4dns.o
 	$(FC) $(FFLAGS) -o $@ $^ $(LIBS)
 
-$(BUILDDIR)/stag4dns.o: src/stag4dns.f90 $(OBJ) | $(BUILDDIR)
+$(BUILDDIR)/stag4dns.o: src/stag4dns.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 tests: $(TESTS)
