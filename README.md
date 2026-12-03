@@ -92,9 +92,9 @@ source $HOME/stag4dns/examples/arrhenius_env.sh && make -C $HOME/stag4dns CONFIG
 
 This compiles with `mpifort -O3 -fast -tp=neoverse-v2 -cpp -acc -cuda -gpu=cc90 -D_GPU -module build` and links `-cudalib=cufft`. Unlike HiCHAN no cuDecomp is needed: stag4dns does its own transposes with CUDA-aware MPI on device buffers.
 
-**Batch jobs:** copy nothing, just submit from the run directory (with `input.nml`): `sbatch -A <project> $HOME/stag4dns/examples/arrhenius_job.sh` (set `-N` and the time in the script). It follows the HiCHAN job script that runs on Arrhenius: the module, `UCX_MEMTYPE_CACHE=n`, the NCCL settings per number of nodes passed on the `srun` line (Open MPI may use NCCL for collectives on GPU buffers), and `srun --mpi=pmix`. Without `--mpi=pmix` the ranks start as singletons that all use GPU 0; stag4dns prints the GPU of every rank and warns if two ranks share one.
+**Batch jobs:** copy nothing, just submit from the run directory (with `input.nml`): `sbatch -A <project> $HOME/stag4dns/examples/arrhenius_job.sh` (set `-N` and the time in the script). It follows the HiCHAN job script that runs on Arrhenius: the module, `UCX_MEMTYPE_CACHE=n`, the NCCL settings per number of nodes passed on the `srun` line (Open MPI may use NCCL for collectives on GPU buffers), and `srun --mpi=pmix`. For single-node jobs it also sets `OMPI_MCA_btl=^ofi` and `OMPI_MCA_mtl=^ofi`: on one node Open MPI's libfabric components crash in `MPI_Init` (segmentation fault in `fi_fabric`), in batch jobs as well as interactively; between nodes the site's settings are kept. Without `--mpi=pmix` the ranks start as singletons that all use GPU 0; stag4dns prints the GPU of every rank and warns if two ranks share one.
 
-**Interactive runs:** `source examples/arrhenius_env.sh` first. It also sets `OMPI_MCA_btl=^ofi` and `OMPI_MCA_mtl=^ofi` for one node: in an `srun` step started from an interactive shell Open MPI's libfabric components crashed in `MPI_Init` (segmentation fault in `fi_fabric`).
+**Interactive runs:** `source examples/arrhenius_env.sh` first (the same settings, including `OMPI_MCA_btl=^ofi` and `OMPI_MCA_mtl=^ofi` for one node).
 
 ## Run
 

@@ -30,13 +30,21 @@ export NCCL_DEBUG=WARN
 # this environment, so a different choice is given on the srun line (NCCL_TASK_ENV):
 # - one node: the site's libfabric (OFI) NCCL plugin fails -> NCCL_NET_PLUGIN=none NCCL_NET=Socket
 # - several nodes: the site's settings (Socket would be very slow between the nodes)
+# Open MPI: on ONE node its libfabric (OFI) components crash in MPI_Init (segmentation fault in fi_fabric, from
+# mca_btl_base_select; also in batch jobs): they are switched off, MPI then uses shared memory / CUDA IPC between
+# the GPUs of the node. Several nodes: the site's settings (MPI needs OFI between the nodes; the HiCHAN tests
+# showed that Open MPI works there). The site does not reset OMPI_MCA_* in the tasks, so export is enough.
 NNODES=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-1}}
 if [ "$NNODES" -eq 1 ]; then
   NCCL_TASK_ENV="NCCL_NET_PLUGIN=none NCCL_NET=Socket"
+  export OMPI_MCA_btl=^ofi
+  export OMPI_MCA_mtl=^ofi
 else
   NCCL_TASK_ENV=""
+  unset OMPI_MCA_btl OMPI_MCA_mtl
 fi
-echo "$NNODES node(s); set in every task: ${NCCL_TASK_ENV:-(nothing, site NCCL settings)}"
+echo "$NNODES node(s); set in every task: ${NCCL_TASK_ENV:-(nothing, site NCCL settings)}" \
+     "${OMPI_MCA_btl:+OMPI_MCA_btl=$OMPI_MCA_btl OMPI_MCA_mtl=$OMPI_MCA_mtl}"
 
 # ---- build on this node (aarch64; the login nodes are x86_64). Nothing is done if stag4dns is up to date;
 # after a git pull only the changed files are compiled; everything if the last build was for another
@@ -54,5 +62,3 @@ cd $SLURM_SUBMIT_DIR
 srun --mpi=pmix env $NCCL_TASK_ENV $S4/stag4dns
 # if Slurm does not give each task its own GPU (or the ranks end up on the same GPU), bind explicitly:
 #   srun --mpi=pmix --gpus-per-task=1 --gpu-bind=single:1 env $NCCL_TASK_ENV $S4/stag4dns
-# if MPI_Init crashes in fi_fabric (libfabric) on ONE node, as in interactive steps: add
-#   export OMPI_MCA_btl=^ofi OMPI_MCA_mtl=^ofi        (one node only; between nodes MPI needs OFI)
