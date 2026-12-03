@@ -25,11 +25,14 @@ export OMP_NUM_THREADS=1
 export MPICH_GPU_SUPPORT_ENABLED=1                   # Cray MPICH
 export UCX_MEMTYPE_CACHE=n                           # Open MPI / UCX
 export NCCL_DEBUG=WARN
-# NCCL network, as in the HiCHAN script: stag4dns does not call NCCL itself, but Open MPI may use it for
-# collectives on GPU buffers. The site sets NCCL_NET_PLUGIN/NCCL_NET in every task after srun has copied
-# this environment, so a different choice is given on the srun line (NCCL_TASK_ENV):
-# - one node: the site's libfabric (OFI) NCCL plugin fails -> NCCL_NET_PLUGIN=none NCCL_NET=Socket
+# NCCL network, as in the HiCHAN script (stag4dns does its transposes and halo exchanges with NCCL in the GPU
+# build: NVLink inside a node, the site's plugin over Slingshot between nodes). The site sets
+# NCCL_NET_PLUGIN/NCCL_NET in every task after srun has copied this environment, so a different choice is
+# given on the srun line (NCCL_TASK_ENV):
+# - one node: the site's libfabric (OFI) NCCL plugin fails -> NCCL_NET_PLUGIN=none NCCL_NET=Socket (NCCL then
+#   uses NVLink between the GPUs; Socket is only its transport between nodes)
 # - several nodes: the site's settings (Socket would be very slow between the nodes)
+# If NCCL fails, set transpose_lib = 'mpi' in &parallel (GPU-aware MPI instead).
 # Open MPI: on ONE node its libfabric (OFI) components crash in MPI_Init (segmentation fault in fi_fabric, from
 # mca_btl_base_select; also in batch jobs): they are switched off, MPI then uses shared memory / CUDA IPC between
 # the GPUs of the node. Several nodes: the site's settings (MPI needs OFI between the nodes; the HiCHAN tests

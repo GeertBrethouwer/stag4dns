@@ -13,8 +13,9 @@
 !   * items that only make sense for HiCHAN's spectral/compact method are
 !     read and ignored (fd_order, dealias, fft_2d, ns_method, vv_neumann,
 !     nl_form, impl_maxit, impl_tol, pres_lu_stored, scal_form,
-!     transpose_lib, transpose_prec, cudecomp_*): a note is printed when
-!     they differ from the HiCHAN defaults
+!     transpose_prec, cudecomp_*): a note is printed when they differ from the HiCHAN defaults
+!   * transpose_lib: 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'; HiCHAN's
+!     'cudecomp'/'diezdecomp' mean 'auto' here
 !   * extensions: uwall_bot, uwall_top (&physics, Couette flow);
 !     sinit(n) = 'mode' with smode_file (&scalars)
 !-----------------------------------------------------------------------
@@ -93,7 +94,7 @@ module mod_param
   real(rp) :: ri(nscal_max) = 0._rp
   ! &parallel
   integer :: pdims(2) = [0, 0]
-  character(len=12) :: transpose_lib = 'auto'
+  character(len=12) :: transpose_lib = 'auto'      ! 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'
   character(len=8)  :: transpose_prec = 'double'
   integer :: cudecomp_t_backend = 0
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
@@ -228,8 +229,10 @@ contains
       write(*,'(a)') '  note: ns_method, nl_form, vv_neumann are HiCHAN settings and are ignored'
     if (nscal > 0 .and. trim(scal_form) /= 'advective') &
       write(*,'(a)') '  note: scal_form is ignored (stag4dns: divergence form that conserves the scalar variance)'
-    if (trim(transpose_lib) /= 'auto' .or. trim(transpose_prec) /= 'double') &
-      write(*,'(a)') '  note: transpose_lib/transpose_prec are ignored (stag4dns: MPI transposes, double)'
+    if (trim(transpose_lib) == 'cudecomp' .or. trim(transpose_lib) == 'diezdecomp') &
+      write(*,'(a)') "  note: transpose_lib = '"//trim(transpose_lib)//"' is a HiCHAN library; stag4dns uses 'auto'"
+    if (trim(transpose_prec) /= 'double') &
+      write(*,'(a)') '  note: transpose_prec is ignored (stag4dns: double precision)'
     if (iout_field > 0) write(*,'(a)') '  note: iout_field (3D field output) is not implemented; ignored'
     write(*,'(a)') ' ===================================================================================='
   end subroutine print_setup

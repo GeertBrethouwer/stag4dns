@@ -9,13 +9,19 @@
 !   x-pencil : (nx , nyx, nzl)   nyx = ny/p1   (transpose inside comm_x)
 !   z-pencil : (nxl, nyz, nz )   nyz = ny/p2   (transpose inside comm_z)
 !
-! All buffers are device resident; MPI is called on device addresses
-! (GPU-aware MPI) through "host_data use_device".  With p1 = 1 (or p2 = 1)
-! the corresponding transposes and halo exchanges are local device copies.
+! All buffers are device resident.  The transposes (all-to-all inside comm_x /
+! comm_z) and halo exchanges (send/receive) between ranks use NCCL in the GPU
+! build (transpose_lib = 'auto' or 'nccl': NVLink inside a node, the site's
+! network plugin between nodes, as cuDecomp/NCCL in HiCHAN), or GPU-aware MPI
+! on device addresses (transpose_lib = 'mpi'; always in the CPU build).  With
+! p1 = 1 (or p2 = 1) the corresponding transposes and halo exchanges are local
+! device copies.
 !-----------------------------------------------------------------------
 module mod_decomp
   use mpi
+  use, intrinsic :: iso_c_binding
   use mod_types
+  use mod_param, only: transpose_lib
 #ifdef _OPENACC
   use openacc
 #endif
@@ -30,7 +36,52 @@ module mod_decomp
   integer :: p1, p2, coord(2)
   integer :: nbr_xm, nbr_xp, nbr_zm, nbr_zp
   integer :: nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi
-  real(rp), allocatable :: hbuf_s(:), hbuf_r(:), tbuf_s(:), tbuf_r(:)
+  real(rp), allocatable, target :: hbuf_s(:), hbuf_r(:), tbuf_s(:), tbuf_r(:)
+  ! NCCL
+  logical :: use_nccl = .false.
+  type(c_ptr) :: nc_cart = c_null_ptr, nc_x = c_null_ptr, nc_z = c_null_ptr
+  integer(c_intptr_t) :: nstream = 0
+#ifdef _NCCL
+  interface
+    integer(c_int) function s4_set_device(dev) bind(C, name='s4_set_device')
+      import :: c_int
+      integer(c_int), value :: dev
+    end function
+    integer(c_int) function s4_nccl_unique_id(id) bind(C, name='s4_nccl_unique_id')
+      import :: c_int, c_char
+      character(kind=c_char) :: id(128)
+    end function
+    integer(c_int) function s4_nccl_init(comm, nranks, id, rank) bind(C, name='s4_nccl_init')
+      import :: c_int, c_char, c_ptr
+      type(c_ptr) :: comm
+      integer(c_int), value :: nranks, rank
+      character(kind=c_char) :: id(128)
+    end function
+    integer(c_int) function s4_nccl_destroy(comm) bind(C, name='s4_nccl_destroy')
+      import :: c_int, c_ptr
+      type(c_ptr), value :: comm
+    end function
+    integer(c_int) function s4_nccl_alltoall(sb, rb, blk, nranks, comm, stream) bind(C, name='s4_nccl_alltoall')
+      import :: c_int, c_ptr, c_long_long, c_intptr_t
+      type(c_ptr), value :: sb, rb, comm
+      integer(c_long_long), value :: blk
+      integer(c_int), value :: nranks
+      integer(c_intptr_t), value :: stream
+    end function
+    integer(c_int) function s4_nccl_sendrecv(sb, n, dest, rb, src, comm, stream) bind(C, name='s4_nccl_sendrecv')
+      import :: c_int, c_ptr, c_long_long, c_intptr_t
+      type(c_ptr), value :: sb, rb, comm
+      integer(c_long_long), value :: n
+      integer(c_int), value :: dest, src
+      integer(c_intptr_t), value :: stream
+    end function
+    subroutine s4_nccl_errstr(code, buf, len) bind(C, name='s4_nccl_errstr')
+      import :: c_int, c_char
+      integer(c_int), value :: code, len
+      character(kind=c_char) :: buf(*)
+    end subroutine
+  end interface
+#endif
 contains
   !
   subroutine abort_run(msg)
@@ -73,6 +124,7 @@ contains
     call MPI_Cart_sub(comm_cart, remain, comm_x, ierr)
     remain = [.false., .true.]
     call MPI_Cart_sub(comm_cart, remain, comm_z, ierr)
+    call init_comm_lib()
     nxl = nx/p1; nzl = nz/p2; nyx = ny/p1; nyz = ny/p2
     ioff = coord(1)*nxl; koff = coord(2)*nzl
     jlo = 1-ngy; jhi = ny+ngy
@@ -105,6 +157,9 @@ contains
     mydev = -1
     if (ndev > 0) then
       mydev = mod(lrank, ndev)
+#ifdef _NCCL
+      if (dtype /= acc_device_host) ierr = s4_set_device(mydev)   ! NCCL uses the current CUDA device
+#endif
       call acc_set_device_num(mydev, dtype)
     end if
     ! report the GPU of every rank (two ranks on one GPU would be slow and is flagged)
@@ -134,7 +189,75 @@ contains
 #endif
   end subroutine select_device
   !
+  ! transposes and halo exchanges between ranks: NCCL or GPU-aware MPI (transpose_lib in &parallel)
+  subroutine init_comm_lib()
+    character(len=12) :: lib
+    lib = transpose_lib
+    if (lib == 'cudecomp' .or. lib == 'diezdecomp') lib = 'auto'    ! HiCHAN values: the default here
+#ifdef _NCCL
+    use_nccl = (lib /= 'mpi')
+#else
+    if (lib == 'nccl') call abort_run("transpose_lib = 'nccl', but stag4dns was built without NCCL (make GPU=1)")
+    use_nccl = .false.
+#endif
+    if (lib /= 'auto' .and. lib /= 'mpi' .and. lib /= 'nccl') &
+      call abort_run("transpose_lib must be 'auto', 'nccl' or 'mpi'")
+#ifdef _NCCL
+    if (use_nccl) then
+#ifdef _GPU
+      nstream = int(acc_get_cuda_stream(acc_async_sync), c_intptr_t)
+#endif
+      call nccl_comm(comm_cart, nc_cart)
+      call nccl_comm(comm_x, nc_x)
+      call nccl_comm(comm_z, nc_z)
+    end if
+#endif
+    if (myid == 0) write(*,'(a,a)') '  transposes and halo exchanges: ', &
+      trim(merge('NCCL               ', 'MPI (GPU-aware MPI)', use_nccl))
+  end subroutine init_comm_lib
+  !
+#ifdef _NCCL
+  ! NCCL communicator with the ranks of the MPI communicator comm (rank 0 makes the id, MPI broadcasts it)
+  subroutine nccl_comm(comm, nc)
+    integer, intent(in) :: comm
+    type(c_ptr), intent(out) :: nc
+    character(kind=c_char) :: id(128)
+    integer :: r, n, ierr, e
+    call MPI_Comm_rank(comm, r, ierr)
+    call MPI_Comm_size(comm, n, ierr)
+    e = 0
+    if (r == 0) e = s4_nccl_unique_id(id)
+    call nccl_check(e, 'ncclGetUniqueId')
+    call MPI_Bcast(id, 128, MPI_CHARACTER, 0, comm, ierr)
+    e = s4_nccl_init(nc, n, id, r)
+    call nccl_check(e, 'ncclCommInitRank')
+  end subroutine nccl_comm
+  !
+  subroutine nccl_check(e, what)
+    integer, intent(in) :: e
+    character(len=*), intent(in) :: what
+    character(kind=c_char) :: buf(200)
+    character(len=200) :: msg
+    integer :: k
+    if (e == 0) return
+    call s4_nccl_errstr(e, buf, 200)
+    msg = ''
+    do k = 1, 200
+      if (buf(k) == c_null_char) exit
+      msg(k:k) = buf(k)
+    end do
+    call abort_run(what//' failed: '//trim(msg)//' (NCCL_DEBUG=INFO for details; transpose_lib = ''mpi'' avoids NCCL)')
+  end subroutine nccl_check
+#endif
+  !
   subroutine decomp_finalize()
+    integer :: e
+#ifdef _NCCL
+    if (use_nccl) then
+      e = s4_nccl_destroy(nc_cart); e = s4_nccl_destroy(nc_x); e = s4_nccl_destroy(nc_z)
+    end if
+#endif
+    e = 0
     !$acc exit data delete(hbuf_s, hbuf_r, tbuf_s, tbuf_r)
     deallocate(hbuf_s, hbuf_r, tbuf_s, tbuf_r)
   end subroutine decomp_finalize
@@ -144,8 +267,17 @@ contains
   !---------------------------------------------------------------------
   subroutine sendrecv_dev(sb, rb, n, dest, src, tag)
     integer,  intent(in) :: n, dest, src, tag
-    real(rp), intent(inout) :: sb(n), rb(n)
+    real(rp), intent(inout), target :: sb(n), rb(n)
     integer :: ierr
+#ifdef _NCCL
+    if (use_nccl) then
+      !$acc host_data use_device(sb, rb)
+      ierr = s4_nccl_sendrecv(c_loc(sb), int(n, c_long_long), dest, c_loc(rb), src, nc_cart, nstream)
+      !$acc end host_data
+      call nccl_check(ierr, 'NCCL send/receive (halo exchange)')
+      return
+    end if
+#endif
     !$acc host_data use_device(sb, rb)
     call MPI_Sendrecv(sb, n, MPI_DOUBLE_PRECISION, dest, tag, &
                       rb, n, MPI_DOUBLE_PRECISION, src,  tag, comm_cart, MPI_STATUS_IGNORE, ierr)
@@ -154,8 +286,21 @@ contains
   !
   subroutine alltoall_dev(sb, rb, blk, ntot, comm)
     integer,  intent(in) :: blk, ntot, comm
-    real(rp), intent(inout) :: sb(ntot), rb(ntot)
-    integer :: ierr
+    real(rp), intent(inout), target :: sb(ntot), rb(ntot)
+    integer :: ierr, n
+#ifdef _NCCL
+    type(c_ptr) :: nc
+    if (use_nccl) then
+      nc = nc_z; if (comm == comm_x) nc = nc_x
+      call MPI_Comm_size(comm, n, ierr)
+      !$acc host_data use_device(sb, rb)
+      ierr = s4_nccl_alltoall(c_loc(sb), c_loc(rb), int(blk, c_long_long), n, nc, nstream)
+      !$acc end host_data
+      call nccl_check(ierr, 'NCCL all-to-all (transpose)')
+      return
+    end if
+#endif
+    n = 0
     !$acc host_data use_device(sb, rb)
     call MPI_Alltoall(sb, blk, MPI_DOUBLE_PRECISION, rb, blk, MPI_DOUBLE_PRECISION, comm, ierr)
     !$acc end host_data

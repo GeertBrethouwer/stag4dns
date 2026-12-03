@@ -90,7 +90,9 @@ srun --pty bash
 source $HOME/stag4dns/examples/arrhenius_env.sh && make -C $HOME/stag4dns CONFIG=configs/arrhenius.mk
 ```
 
-This compiles with `mpifort -O3 -fast -tp=neoverse-v2 -cpp -acc -cuda -gpu=cc90 -D_GPU -module build` and links `-cudalib=cufft`. Unlike HiCHAN no cuDecomp is needed: stag4dns does its own transposes with CUDA-aware MPI on device buffers.
+This compiles with `mpifort -O3 -fast -tp=neoverse-v2 -cpp -acc -cuda -gpu=cc90 -D_GPU -D_NCCL -module build` (plus `src/s4_nccl.c` with `mpicc`) and links `-cudalib=cufft,nccl`. No cuDecomp is needed: stag4dns does its own transposes.
+
+**Transposes and halo exchanges** go through NCCL in the GPU build (`transpose_lib = 'auto'` or `'nccl'` in `&parallel`): NVLink between the GPUs of a node and the site's NCCL plugin over Slingshot between nodes, as hichan's cuDecomp/NCCL. `transpose_lib = 'mpi'` uses GPU-aware MPI instead; with Open MPI's OFI components switched off on one node this ran at only about 1.3 GB/s per GPU (95 % of a step at 2048 × 321 × 1536 on 4 GPUs). At start-up stag4dns prints which one it uses. The NCCL path was tested on the CPU with an MPI mock of NCCL (`make ACC=1 NCCL_MOCK=1`: identical results to the MPI path).
 
 **Batch jobs:** copy nothing, just submit from the run directory (with `input.nml`): `sbatch -A <project> $HOME/stag4dns/examples/arrhenius_job.sh` (set `-N` and the time in the script). It follows the HiCHAN job script that runs on Arrhenius: the module, `UCX_MEMTYPE_CACHE=n`, the NCCL settings per number of nodes passed on the `srun` line (Open MPI may use NCCL for collectives on GPU buffers), and `srun --mpi=pmix`. For single-node jobs it also sets `OMPI_MCA_btl=^ofi` and `OMPI_MCA_mtl=^ofi`: on one node Open MPI's libfabric components crash in `MPI_Init` (segmentation fault in `fi_fabric`), in batch jobs as well as interactively; between nodes the site's settings are kept. Without `--mpi=pmix` the ranks start as singletons that all use GPU 0; stag4dns prints the GPU of every rank and warns if two ranks share one.
 

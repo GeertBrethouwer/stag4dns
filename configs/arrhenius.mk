@@ -13,7 +13,9 @@
 # Run with srun --mpi=pmix, one rank per GPU (examples/arrhenius_job.sh).
 #
 FC     := mpifort
+CC     := mpicc
 GPU    := 1
+NCCL   := 1          # NCCL transposes/halo exchanges (transpose_lib = 'auto'/'nccl'); NCCL := 0: MPI only
 GPU_CC := cc90
 # -tp=neoverse-v2 targets the Grace CPU (host code); the GPU code is generated for sm_90
 FFLAGS := -O3 -fast -tp=neoverse-v2

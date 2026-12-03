@@ -4,10 +4,12 @@
 #   make                              CPU build: GNU (or any MPI wrapper) + FFTW3
 #   make ACC=1                        CPU build with the OpenACC directives (gfortran -fopenacc, host
 #                                     fallback; checks the directives)
-#   make GPU=1                        GPU build with nvfortran: OpenACC + cuFFT, GPU-aware MPI
+#   make GPU=1                        GPU build with nvfortran: OpenACC + cuFFT, NCCL transposes and halo
+#                                     exchanges (NCCL=0: without NCCL, GPU-aware MPI only)
 #   make CONFIG=configs/arrhenius.mk  NSC Arrhenius (GH200), see that file for the module to load
 #   make tests                        verification programs (tests/run_tests.sh runs them)
 #   make DEBUG=1                      CPU debug build (bounds checks, FPE traps)
+#   make ACC=1 NCCL_MOCK=1            test of the NCCL code path on the CPU with an MPI mock of NCCL
 #
 # Machine settings can be put in a file and passed with CONFIG=... (as in HiCHAN).
 #
@@ -23,10 +25,15 @@ endif
 ifeq ($(origin FC),default)
 FC := mpif90
 endif
+ifeq ($(origin CC),default)
+CC := mpicc
+endif
 GPU      ?= 0
 ACC      ?= 0
 DEBUG    ?= 0
 GPU_CC   ?= cc90
+NCCL     ?= 1
+NCCL_MOCK ?= 0
 FFTW_INC ?= /usr/include
 FFTW_LIB ?= -lfftw3
 
@@ -34,6 +41,7 @@ BUILDDIR := build
 DEFINES  :=
 INCS     :=
 LIBS     :=
+COBJ     :=
 
 ifeq ($(strip $(GPU)),1)
   # NVIDIA HPC SDK (nvfortran): OpenACC on the GPU, cuFFT
@@ -41,7 +49,13 @@ ifeq ($(strip $(GPU)),1)
   FFLAGS  += -cpp -acc -cuda -gpu=$(GPU_CC) -Minfo=accel
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
-  LIBS    += -cudalib=cufft
+  ifeq ($(strip $(NCCL)),1)
+    DEFINES += -D_NCCL
+    COBJ    += $(BUILDDIR)/s4_nccl.o
+    LIBS    += -cudalib=cufft,nccl
+  else
+    LIBS    += -cudalib=cufft
+  endif
 else ifneq ($(findstring nvfortran,$(shell $(FC) --version 2>/dev/null | head -2)),)
   # nvfortran on the CPU (FFTW)
   FFLAGS  ?= -O3 -fast
@@ -59,6 +73,10 @@ else
   FFLAGS  += -cpp -ffree-line-length-none -fno-range-check
   ifeq ($(strip $(ACC)),1)
     FFLAGS += -fopenacc
+  endif
+  ifeq ($(strip $(NCCL_MOCK)),1)
+    DEFINES += -D_NCCL
+    COBJ    += $(BUILDDIR)/s4_nccl.o $(BUILDDIR)/mock_nccl.o
   endif
   MODFLAG := -J$(BUILDDIR)
   INCS    += -I$(FFTW_INC)
@@ -80,7 +98,7 @@ $(BUILDDIR):
 
 # processor type + compiler settings of the build (rebuild everything when they change)
 STAMP := $(BUILDDIR)/.arch
-STAMPTXT := $(shell uname -m) $(FC) $(FFLAGS) $(DEFINES) $(LIBS)
+STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS)
 $(STAMP): FORCE | $(BUILDDIR)
 	@echo '$(STAMPTXT)' | cmp -s - $@ || echo '$(STAMPTXT)' > $@
 FORCE:
@@ -90,13 +108,17 @@ $(BUILDDIR)/%.o: src/%.f90 $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 $(BUILDDIR)/%.o: src/%.F90 $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+$(BUILDDIR)/s4_nccl.o: src/s4_nccl.c $(STAMP) | $(BUILDDIR)
+	$(CC) -O2 -c $< -o $@
+$(BUILDDIR)/mock_nccl.o: tests/mock_nccl.c $(STAMP) | $(BUILDDIR)
+	$(CC) -O2 -c $< -o $@
 $(BUILDDIR)/%.o: tests/%.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 # module dependencies
 $(BUILDDIR)/mod_param.o:    $(BUILDDIR)/mod_types.o
 $(BUILDDIR)/mod_timer.o:    $(BUILDDIR)/mod_types.o
-$(BUILDDIR)/mod_decomp.o:   $(BUILDDIR)/mod_types.o
+$(BUILDDIR)/mod_decomp.o:   $(BUILDDIR)/mod_types.o $(BUILDDIR)/mod_param.o
 $(BUILDDIR)/mod_grid.o:     $(BUILDDIR)/mod_param.o $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_fft.o:      $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_poisson.o:  $(BUILDDIR)/mod_fft.o $(BUILDDIR)/mod_grid.o $(BUILDDIR)/mod_timer.o
@@ -108,14 +130,14 @@ $(BUILDDIR)/mod_stats.o:    $(BUILDDIR)/mod_grid.o
 $(BUILDDIR)/mod_io.o:       $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/stag4dns.o:     $(OBJ)
 
-stag4dns: $(OBJ) $(BUILDDIR)/stag4dns.o
+stag4dns: $(OBJ) $(COBJ) $(BUILDDIR)/stag4dns.o
 	$(FC) $(FFLAGS) -o $@ $^ $(LIBS)
 
 $(BUILDDIR)/stag4dns.o: src/stag4dns.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
 	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 tests: $(TESTS)
-$(TESTS): %: $(OBJ) $(BUILDDIR)/%.o
+$(TESTS): %: $(OBJ) $(COBJ) $(BUILDDIR)/%.o
 	$(FC) $(FFLAGS) -o $@ $^ $(LIBS)
 
 clean:
