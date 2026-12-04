@@ -47,11 +47,12 @@ RHS_MAXREG ?= 0
 ifeq ($(strip $(GPU)),1)
   # NVIDIA HPC SDK (nvfortran): OpenACC on the GPU, cuFFT
   FFLAGS  ?= -O3 -fast
-  FFLAGS  += -cpp -acc -cuda -gpu=$(GPU_CC)$(GPU_XOPT) -Minfo=accel
+  FFLAGS  += -cpp -acc -cuda -gpu=$(GPU_CC) -Minfo=accel
   # RHS_MAXREG=n: register limit of the GPU kernels of mod_rhs (momentum right-hand side) only, e.g.
-  #   make CONFIG=configs/arrhenius.mk RHS_MAXREG=128      (0 or empty: no limit)
+  #   make CONFIG=configs/arrhenius.mk RHS_MAXREG=128      (0: no limit)
+  # (a separate variable XFLAGS in the compile rules: a CONFIG file may define FFLAGS with :=)
   ifneq ($(filter-out 0,$(strip $(RHS_MAXREG))),)
-    $(BUILDDIR)/mod_rhs.o: private GPU_XOPT = ,maxregcount:$(strip $(RHS_MAXREG))
+    $(BUILDDIR)/mod_rhs.o: private XFLAGS = -gpu=$(GPU_CC),maxregcount:$(strip $(RHS_MAXREG))
   endif
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
@@ -111,15 +112,15 @@ FORCE:
 
 # sources are compiled in the order of SRC (module dependencies)
 $(BUILDDIR)/%.o: src/%.f90 $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 $(BUILDDIR)/%.o: src/%.F90 $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 $(BUILDDIR)/s4_nccl.o: src/s4_nccl.c $(STAMP) | $(BUILDDIR)
 	$(CC) -O2 -c $< -o $@
 $(BUILDDIR)/mock_nccl.o: tests/mock_nccl.c $(STAMP) | $(BUILDDIR)
 	$(CC) -O2 -c $< -o $@
 $(BUILDDIR)/%.o: tests/%.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 # module dependencies
 $(BUILDDIR)/mod_param.o:    $(BUILDDIR)/mod_types.o
@@ -140,7 +141,7 @@ stag4dns: $(OBJ) $(COBJ) $(BUILDDIR)/stag4dns.o
 	$(FC) $(FFLAGS) -o $@ $^ $(LIBS)
 
 $(BUILDDIR)/stag4dns.o: src/stag4dns.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 tests: $(TESTS)
 $(TESTS): %: $(OBJ) $(COBJ) $(BUILDDIR)/%.o

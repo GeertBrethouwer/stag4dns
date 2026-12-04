@@ -15,7 +15,7 @@
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 30: about two RK stages of the kernels below)
 #   NCU_SET     Nsight Compute section set (default full)
 #   KERNELS     regular expression of the kernels for Nsight Compute
-#   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0 128 96";
+#   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0 128 96 80";
 #               0 = no limit; "" = no comparison)
 #   ZMARCH      loop orders to compare (&parallel zmarch, default ".true. .false.")
 #   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 3: u, v, w)
@@ -37,7 +37,7 @@ S4=${S4:-$HOME/stag4dns}
 NSTEP_NSYS=${NSTEP_NSYS:-20}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
-MAXREGS=${MAXREGS-0 128 96}
+MAXREGS=${MAXREGS-0 128 96 80}
 ZMARCH=${ZMARCH-.true. .false.}
 VAR_KERNELS=${VAR_KERNELS:-mom_core}
 VAR_COUNT=${VAR_COUNT:-3}
@@ -195,6 +195,7 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$ZMARCH" ]; then
     echo "  exit code $?; $V/run.log"
     {
     echo; echo "---- RHS_MAXREG=$r (0: no limit), zmarch=$z"
+    echo "compiled with: $(grep -o '\-gpu=[^ ]*' $OUT/build_r$r.log 2>/dev/null | sort -u | tr '\n' ' ')"
     if [ -f rank0.ncu-rep ]; then
       $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
       python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
