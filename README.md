@@ -21,7 +21,7 @@ The input file (`input.nml`) and the main output (`data/log.dat`, `data/stats.da
 | Forcing | Constant flow rate (`cfr`), constant pressure gradient (`cpg`) or none |
 | Scalars | Up to 16, at the cell centres: ∂s/∂t + ∇·(us) = ∇²s/(Re Pr) + Q_c + Q_u u/U_b. Same 4th-order divergence form (the staggered face velocities are the fluxing velocities at ±½, ±3/2), which conserves the scalar variance discretely in the interior. Dirichlet or Neumann walls (`sbc_bot`, `sbc_top`), wall-normal diffusion explicit or θ-method per scalar (`scal_theta`). |
 | Buoyancy | Boussinesq: momentum source −Σ Ri_n s_n e_g, any direction of gravity (`&buoyancy`), scalar interpolated to the velocity points with 4th order. |
-| Parallelism | 2D pencil decomposition. Physical space in y-pencils, so wall closures and the y-solve are local. GPU-aware MPI on device buffers. With `p1 = 1` the x-transposes are local copies. |
+| Parallelism | 2D pencil decomposition. Physical space in y-pencils, so wall closures and the y-solve are local. GPU-aware MPI on device buffers. With `p1 = 1` the Poisson solver uses a slab path: x-FFT directly in the y-pencil and one all-to-all each way to an (z, x/p2, y) pencil, where the z-FFTs and the y-solve run. |
 | Precision | real64 throughout |
 
 Stability comes from discrete kinetic-energy conservation. In the interior (periodic directions and stretched y) the convective operator does no work to round-off, so no upwinding, filtering or artificial dissipation is needed. A small residual remains from the near-wall ghost closures: it is about 1e-7 relative for smooth fields and falls at 2nd order with resolution.
@@ -142,7 +142,7 @@ evaluates HiCHAN's Fourier series at the staggered points of stag4dns (exactly i
 Each section is timed with `MPI_Wtime`, preceded by `!$acc wait` so GPU timings are valid. At the end the program prints the min/avg/max over ranks, the time per step, and the percentage of the full time step. Sections:
 
 - `step`, `dt`, `rhs`, `scalar`, `rk_update`, `implicit_y`, `projection`
-- inside projection: `proj:divergence`, `poisson:transpose`, `poisson:fft`, `poisson:band_solve`, `proj:correct`
+- inside projection: `proj:divergence`, `poisson:transpose`, `poisson:fft_x`, `poisson:fft_z`, `poisson:band_solve`, `proj:correct`
 - boundary conditions: `bc:halo_xz`, `bc:ghost_y`
 - `cfr_forcing`, `diagnostics`, `statistics`, `io`
 
@@ -205,21 +205,21 @@ measured on Arrhenius.
 
 ## Performance notes for Arrhenius (GH200)
 
-Measured on one node (4 GH200), 2048 × 321 × 1536 points, no scalars, before the changes below:
+Measured on one node (4 GH200), 2048 × 321 × 1536 points (Re = 18500, Re_τ ≈ 930), no scalars:
 
-| | explicit | θ = ½ (`visc_theta = 0.5`) |
-|---|---|---|
-| time per step | 0.47 s | 0.61 s |
-| Δt | 1.46e-3 (viscous limit) | 2.45e-3 on average (advective limit, cfl = 1.35, Re_τ ≈ 700–780) |
-| wall time per time unit h/U_b | 321 s | 249 s |
+| | explicit, RK3 | θ = ½, RK3 | θ = ½, RK3 with 4 stages, cfl = 2.15 |
+|---|---|---|---|
+| time per step | 0.47 s | 0.61 s | 0.74 s |
+| average Δt | 1.46e-3 (viscous limit) | 2.45e-3 (advective limit) | 4.17e-3 |
+| wall time per time unit h/U_b | 321 s | 249 s | 177 s |
 
-Share of a step with θ = ½: projection 49 % (NCCL transposes 24 %, FFTs 14 %), implicit y-solves 19 %, momentum RHS 18 %, RK update 10 %. The transposes run at about 120 GB/s per GPU over NVLink (NCCL); with GPU-aware MPI on one node (OFI off) they ran at about 1.3 GB/s.
+The last column is with contiguous z-FFTs, one shared factorisation for u and w in the implicit y-solves and the old pressure gradient applied in the right-hand-side kernel. Per RK stage: transposes 54 ms, RHS 36 ms, implicit y-solves 24 ms, RK update 23 ms, FFTs 15 ms, correction 11 ms, band solve 7 ms. The NCCL all-to-alls run at about 125 GB/s per GPU over NVLink; with GPU-aware MPI on one node (OFI off) they ran at about 1.3 GB/s.
 
-- One MPI rank per GPU. Prefer `p1 = 1`: the x-transposes are then local copies; the number of GPUs must be such that `nx/p1`, `nz/p2`, `(ny-1)/p1`, `(ny-1)/p2` are integers (powers of two for the usual grids).
+- Since that measurement: slab Poisson solver for `p1 = 1` (2 all-to-alls per solve instead of 4 all-to-alls and 4 local copies; printed at start-up as `Poisson solver: slab`). Expected about 0.12 s less per step.
+- One MPI rank per GPU. Use `p1 = 1` (slab Poisson solver; also needs `nx` divisible by `p2`, otherwise the pencil path is used). The number of GPUs must be such that `nz/p2` (≥ 3) and `(ny-1)/p2` are integers (powers of two for the usual grids).
 - Memory: about 23 full 3D real64 arrays plus cuFFT work space, about 185–200 B per grid point (2048 × 321 × 1536: about 47 GB per GPU on 4 GPUs).
-- `rk_stages = 4` with `cfl = 2.2` (the same fraction of its stability limit √8 as `cfl = 1.35` of √3): 4/3 of the work per step, 1.63 × larger Δt; verified on the TS wave (same accuracy), expected about 18 % less wall time per time unit when the advective limit sets Δt.
-- Since these measurements: the z-pencil is stored with z fastest (contiguous z-FFTs instead of strided ones; the timers now show `poisson:fft_x` and `poisson:fft_z` separately), u and w share one factorisation in the implicit y-solves, and the old pressure gradient of the incremental projection is applied in the right-hand-side kernel (one pass over u, v, w less per stage).
-- Next candidates: the momentum RHS kernel (about 37 ms per evaluation per GPU, roughly 3–4 × above what its memory traffic needs: profile with Nsight Compute first), single-precision transposes (`transpose_prec`).
+- `rk_stages = 4` with `cfl = 2.2` (the same fraction of its stability limit √8 as `cfl = 1.35` of √3): 4/3 of the work per step, about 1.7 × larger Δt; same accuracy on the TS wave.
+- Next candidates: the momentum RHS, RK update and implicit kernels (2.5–4 × above what their memory traffic needs: profile with Nsight Compute first), single-precision all-to-alls for the pressure increment.
 
 ## Limitations and possible extensions
 

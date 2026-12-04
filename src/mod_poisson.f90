@@ -10,6 +10,14 @@
 !        (one GPU thread per wavenumber pair, coalesced along i).
 !        The (0,0) mode is singular (pressure defined up to a constant):
 !        its last equation is replaced by p(ny) = 0.
+!
+! Two data paths:
+!   slab (p1 = 1 and nx divisible by p2, the usual GPU set-up): x-FFT directly
+!        in the y-pencil, ONE all-to-all to the s-pencil (nz, nx/p2, ny) that
+!        holds all of z and y, z-FFT, banded y-solve and inverse z-FFT there,
+!        one all-to-all back, inverse x-FFT.  2 all-to-alls per solve.
+!   pencil (otherwise): y->x, x-FFT, x->y, y->z, z-FFT, z->y, y-solve and back.
+!        8 transposes per solve, 4 of them inside comm_z and 4 inside comm_x.
 !-----------------------------------------------------------------------
 module mod_poisson
   use mod_types
@@ -41,6 +49,13 @@ contains
     end do
     !$acc enter data copyin(px, pz, band_wk, lamx, lamz)
     call fft_init(px, pz)
+    if (myid == 0) then
+      if (slab) then
+        write(*,'(a)') '  Poisson solver: slab (x-FFT in the y-pencil, 2 all-to-alls per solve)'
+      else
+        write(*,'(a)') '  Poisson solver: pencil (8 transposes per solve)'
+      end if
+    end if
   end subroutine poisson_init
   !
   subroutine poisson_finalize()
@@ -52,6 +67,18 @@ contains
   ! in: rhs in a y-pencil array (no halos); out: solution (same array)
   subroutine poisson_solve(py)
     real(rp), intent(inout) :: py(nxl, ny, nzl)
+    if (slab) then
+      ! p1 = 1: py is (nx, ny, nzl), the shape of the x-pencil; the s-pencil uses the storage of pz
+      ! (nz*nxs*ny = nz*nxl*nyz elements, the same batch of contiguous z-transforms)
+      call tic('poisson:fft_x');     call fft_x_fwd(py);             call toc('poisson:fft_x')
+      call tic('poisson:transpose'); call transpose_y_to_s(py, pz);  call toc('poisson:transpose')
+      call tic('poisson:fft_z');     call fft_z_fwd(pz);             call toc('poisson:fft_z')
+      call tic('poisson:band_solve');call band_solve_s(pz, band_wk, nz*nxs); call toc('poisson:band_solve')
+      call tic('poisson:fft_z');     call fft_z_bwd(pz);             call toc('poisson:fft_z')
+      call tic('poisson:transpose'); call transpose_s_to_y(pz, py);  call toc('poisson:transpose')
+      call tic('poisson:fft_x');     call fft_x_bwd(py);             call toc('poisson:fft_x')
+      return
+    end if
     call tic('poisson:transpose'); call transpose_y_to_x(py, px); call toc('poisson:transpose')
     call tic('poisson:fft_x');     call fft_x_fwd(px);            call toc('poisson:fft_x')
     call tic('poisson:transpose'); call transpose_x_to_y(px, py)
@@ -164,4 +191,64 @@ contains
       end do
     end do
   end subroutine band_solve
+  !
+  ! the same banded solve in the s-pencil (nz, nxs, ny), seen as ph(nf, ny) with nf = nz*nxs:
+  ! one thread per (kz, kx) pair, coalesced along kz; wk is the storage of band_wk
+  subroutine band_solve_s(ph, wk, nf)
+    integer,  intent(in)    :: nf
+    real(rp), intent(inout) :: ph(nf, ny), wk(nf, nbmax, ny)
+    real(rp) :: r(-nbmax:nbmax), lam, b, f, d, s, norm
+    integer  :: l, j, m, n, c, ny_, nz_, xo, ix, kz
+    logical  :: zmode
+    ny_ = ny; nz_ = nz; xo = xoffs
+    norm = 1._rp/(real(nx,rp)*real(nz,rp))
+    !$acc parallel loop gang vector default(present) private(r)
+    do l = 1, nf
+      kz = mod(l-1, nz_) + 1
+      ix = xo + (l-1)/nz_ + 1
+      lam   = lamx(ix) + lamz(kz)
+      zmode = (ix == 1 .and. kz == 1)
+      !$acc loop seq
+      do j = 1, ny_
+        !$acc loop seq
+        do m = -nbmax, nbmax
+          r(m) = lyp(m,j)
+        end do
+        r(0) = r(0) + lam
+        b = ph(l,j)*norm
+        if (zmode .and. j == ny_) then
+          r(:) = 0._rp; r(0) = 1._rp; b = 0._rp
+        end if
+        !$acc loop seq
+        do m = -nbmax, -1
+          c = j+m
+          if (c >= 1) then
+            f = r(m)
+            if (f /= 0._rp) then
+              !$acc loop seq
+              do n = 1, nbmax
+                if (m+n <= nbmax) r(m+n) = r(m+n) - f*wk(l,n,c)
+              end do
+              b = b - f*ph(l,c)
+            end if
+          end if
+        end do
+        d = 1._rp/r(0)
+        !$acc loop seq
+        do n = 1, nbmax
+          wk(l,n,j) = r(n)*d
+        end do
+        ph(l,j) = b*d
+      end do
+      !$acc loop seq
+      do j = ny_-1, 1, -1
+        s = ph(l,j)
+        !$acc loop seq
+        do n = 1, nbmax
+          if (j+n <= ny_) s = s - wk(l,n,j)*ph(l,j+n)
+        end do
+        ph(l,j) = s
+      end do
+    end do
+  end subroutine band_solve_s
 end module mod_poisson

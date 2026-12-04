@@ -9,6 +9,10 @@
 !   x-pencil : (nx , nyx, nzl)   nyx = ny/p1   (transpose inside comm_x)
 !   z-pencil : (nz, nxl, nyz)    nyz = ny/p2   (transpose inside comm_z; z fastest,
 !                                for contiguous z-FFTs)
+!   s-pencil : (nz, nxs, ny)     nxs = nx/p2   only with p1 = 1 ("slab" Poisson solver):
+!                                all of z AND all of y, the x-modes split over comm_z.
+!                                The y-pencil then holds all of x, so the x-FFT works on
+!                                it directly and one all-to-all each way suffices.
 !
 ! All buffers are device resident.  The transposes (all-to-all inside comm_x /
 ! comm_z) and halo exchanges (send/receive) between ranks use NCCL in the GPU
@@ -32,11 +36,14 @@ module mod_decomp
             nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi, &
             decomp_init, decomp_finalize, halo_xz, &
             transpose_y_to_x, transpose_x_to_y, transpose_y_to_z, transpose_z_to_y, &
-            abort_run
+            slab, nxs, xoffs, transpose_y_to_s, transpose_s_to_y, abort_run
   integer :: myid, nproc, comm_cart, comm_x, comm_z
   integer :: p1, p2, coord(2)
   integer :: nbr_xm, nbr_xp, nbr_zm, nbr_zp
   integer :: nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi
+  ! slab Poisson solver (p1 = 1, nx divisible by p2): s-pencil (nz, nxs, ny), x-modes xoffs+1..xoffs+nxs
+  logical :: slab = .false.
+  integer :: nxs = 0, xoffs = 0
   real(rp), allocatable, target :: hbuf_s(:), hbuf_r(:), tbuf_s(:), tbuf_r(:)
   ! NCCL
   logical :: use_nccl = .false.
@@ -128,6 +135,10 @@ contains
     call init_comm_lib()
     nxl = nx/p1; nzl = nz/p2; nyx = ny/p1; nyz = ny/p2
     ioff = coord(1)*nxl; koff = coord(2)*nzl
+    slab = (p1 == 1 .and. mod(nx, p2) == 0)
+    if (slab) then
+      nxs = nx/p2; xoffs = coord(2)*nxs        ! the rank in comm_z is coord(2)
+    end if
     jlo = 1-ngy; jhi = ny+ngy
     nyt = jhi-jlo+1
     nh  = ng*nyt*max(nzl, nxl+2*ng)
@@ -595,4 +606,90 @@ contains
       end do
     end do
   end subroutine transpose_z_to_y
+  !
+  !---------------------------------------------------------------------
+  ! transposes y-pencil <-> s-pencil (slab Poisson solver, p1 = 1: nxl = nx;
+  ! inside comm_z).  Block r of the all-to-all is the x-range r*nxs+1..(r+1)*nxs
+  ! of the y-pencil, ordered (k, i, j) as in the s-pencil, so that the s-pencil
+  ! side is contiguous; the strided accesses are reads.
+  !---------------------------------------------------------------------
+  subroutine transpose_y_to_s(ay, as)
+    real(rp), intent(in)  :: ay(nxl, ny, nzl)
+    real(rp), intent(out) :: as(nz, nxs, ny)
+    integer :: i, j, k, r, blk, nxs_, ny_, nzl_
+    nxs_ = nxs; ny_ = ny; nzl_ = nzl
+    if (p2 == 1) then
+      !$acc parallel loop collapse(3) default(present)
+      do j = 1, ny_
+        do i = 1, nxs_
+          do k = 1, nzl_
+            as(k, i, j) = ay(i, j, k)
+          end do
+        end do
+      end do
+      return
+    end if
+    blk = nxs*ny*nzl
+    !$acc parallel loop collapse(4) default(present)
+    do r = 0, p2-1
+      do j = 1, ny_
+        do i = 1, nxs_
+          do k = 1, nzl_
+            tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = ay(r*nxs_+i, j, k)
+          end do
+        end do
+      end do
+    end do
+    call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+    !$acc parallel loop collapse(4) default(present)
+    do j = 1, ny_
+      do i = 1, nxs_
+        do r = 0, p2-1
+          do k = 1, nzl_
+            as(r*nzl_+k, i, j) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
+          end do
+        end do
+      end do
+    end do
+  end subroutine transpose_y_to_s
+  !
+  subroutine transpose_s_to_y(as, ay)
+    real(rp), intent(in)  :: as(nz, nxs, ny)
+    real(rp), intent(out) :: ay(nxl, ny, nzl)
+    integer :: i, j, k, r, blk, nxs_, ny_, nzl_
+    nxs_ = nxs; ny_ = ny; nzl_ = nzl
+    if (p2 == 1) then
+      !$acc parallel loop collapse(3) default(present)
+      do k = 1, nzl_
+        do j = 1, ny_
+          do i = 1, nxs_
+            ay(i, j, k) = as(k, i, j)
+          end do
+        end do
+      end do
+      return
+    end if
+    blk = nxs*ny*nzl
+    !$acc parallel loop collapse(4) default(present)
+    do j = 1, ny_
+      do i = 1, nxs_
+        do r = 0, p2-1
+          do k = 1, nzl_
+            tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = as(r*nzl_+k, i, j)
+          end do
+        end do
+      end do
+    end do
+    call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+    !$acc parallel loop collapse(4) default(present)
+    do r = 0, p2-1
+      do k = 1, nzl_
+        do j = 1, ny_
+          do i = 1, nxs_
+            ay(r*nxs_+i, j, k) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
+          end do
+        end do
+      end do
+    end do
+  end subroutine transpose_s_to_y
 end module mod_decomp

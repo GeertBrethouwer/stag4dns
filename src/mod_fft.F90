@@ -56,8 +56,11 @@ contains
     istat = istat + cufftSetStream(pzb, istream)
     if (istat /= 0) write(*,*) 'stag4dns WARNING: cuFFT plan creation returned ', istat
 #else
-    pxf = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_R2HC], FFTW_ESTIMATE)
-    pxb = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_HC2R], FFTW_ESTIMATE)
+    ! x: also executed on the y-pencil (slab Poisson solver), hence FFTW_UNALIGNED
+    pxf = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_R2HC], &
+                             ior(FFTW_ESTIMATE, FFTW_UNALIGNED))
+    pxb = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_HC2R], &
+                             ior(FFTW_ESTIMATE, FFTW_UNALIGNED))
     pzf = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], 1, nz, pz, [nz], 1, nz, [FFTW_R2HC], FFTW_ESTIMATE)
     pzb = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], 1, nz, pz, [nz], 1, nz, [FFTW_HC2R], FFTW_ESTIMATE)
 #endif
