@@ -56,7 +56,9 @@ def main():
             return None
         u = units[idx[metric]].strip().lower()
         scale = {'nsecond': 1, 'usecond': 1e3, 'msecond': 1e6, 'second': 1e9,
-                 'byte': 1, 'kbyte': 1e3, 'mbyte': 1e6, 'gbyte': 1e9}.get(u, 1)
+                 'ns': 1, 'us': 1e3, 'ms': 1e6, 's': 1e9,
+                 'byte': 1, 'kbyte': 1e3, 'mbyte': 1e6, 'gbyte': 1e9, 'tbyte': 1e12,
+                 'b': 1, 'kb': 1e3, 'mb': 1e6, 'gb': 1e9, 'tb': 1e12}.get(u, 1)
         return v*scale
 
     agg = OrderedDict()

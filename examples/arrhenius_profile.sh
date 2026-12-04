@@ -49,7 +49,8 @@ exec > >(tee -a $OUT/job.log) 2>&1
 
 # ---- build; the GPU kernel information of the compiler (-Minfo=accel) of the main modules goes to minfo.txt
 touch $S4/src/mod_rhs.f90 $S4/src/mod_implicit.f90 $S4/src/mod_poisson.f90 $S4/src/stag4dns.f90
-if ! (cd $S4 && make -j 16 CONFIG=configs/arrhenius.mk) > $OUT/build.log 2>&1; then
+# (serial make: the compiler messages of different files must not be interleaved)
+if ! (cd $S4 && make -j 1 CONFIG=configs/arrhenius.mk) > $OUT/build.log 2>&1; then
   echo "building stag4dns FAILED ($OUT/build.log):"; tail -30 $OUT/build.log; exit 1
 fi
 grep -v '^mpifort\|^mpicc' $OUT/build.log > $OUT/minfo.txt
