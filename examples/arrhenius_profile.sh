@@ -12,7 +12,7 @@
 #
 # Settings (environment, e.g. sbatch --export=ALL,NSTEP_NSYS=30 ...):
 #   NSTEP_NSYS  time steps of the Nsight Systems run (default 20)
-#   NCU_COUNT   kernel launches measured by Nsight Compute (default 26: two RK stages of the kernels below)
+#   NCU_COUNT   kernel launches measured by Nsight Compute (default 30: about two RK stages of the kernels below)
 #   NCU_SET     Nsight Compute section set (default full)
 #   KERNELS     regular expression of the kernels for Nsight Compute
 #
@@ -29,9 +29,9 @@ module load GPU/buildenv-nvhpc/25.9-cu13.0
 
 S4=${S4:-$HOME/stag4dns}
 NSTEP_NSYS=${NSTEP_NSYS:-20}
-NCU_COUNT=${NCU_COUNT:-26}
+NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
-KERNELS=${KERNELS:-'momentum_rhs|cn_rhs|helmholtz_y|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
+KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
 
 # ---- environment as in arrhenius_job.sh (one node)
 NNODES=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-1}}
@@ -134,7 +134,7 @@ if [ -n "$NCU" ]; then
   echo; echo "==================== 3. main kernels (Nsight Compute, rank 0, $NPTS points per rank) ===================="
   if [ -f rank0.ncu-rep ]; then
     M=gpu__time_duration.sum,dram__bytes.sum,dram__bytes_read.sum,dram__bytes_write.sum
-    M=$M,dram__throughput.avg.pct_of_peak_sustained_elapsed,sm__throughput.avg.pct_of_peak_sustained_elapsed
+    M=$M,dram__throughput.avg.pct_of_peak_sustained_elapsed,gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,sm__throughput.avg.pct_of_peak_sustained_elapsed
     M=$M,launch__registers_per_thread,launch__block_size,launch__grid_size
     M=$M,sm__warps_active.avg.pct_of_peak_sustained_active,sm__maximum_warps_per_active_cycle_pct
     M=$M,l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct
@@ -156,7 +156,7 @@ fi
 # ---- compiler information of the kernels
 {
 echo; echo "==================== 4. compiler (-Minfo=accel) of the main routines ===================="
-awk '/^(momentum_rhs|cn_rhs|helmholtz_y|helmholtz_y2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(momentum_rhs|cn_rhs|helmholtz_y|helmholtz_y2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
+awk '/^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
 } >> $SUM
 
 echo "done: send $SUM"

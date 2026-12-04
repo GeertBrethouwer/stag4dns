@@ -17,7 +17,8 @@ COLS = [  # (header, metric, scale, format)
     ('time ms',  'gpu__time_duration.sum', 1e-6, '{:8.3f}'),
     ('DRAM GB',  'dram__bytes.sum', 1e-9, '{:7.2f}'),
     ('GB/s',     None, 1, '{:6.0f}'),
-    ('DRAM%',    'dram__throughput.avg.pct_of_peak_sustained_elapsed', 1, '{:5.1f}'),
+    ('DRAM%',    ('dram__throughput.avg.pct_of_peak_sustained_elapsed',
+                  'gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed'), 1, '{:5.1f}'),
     ('SM%',      'sm__throughput.avg.pct_of_peak_sustained_elapsed', 1, '{:5.1f}'),
     ('regs',     'launch__registers_per_thread', 1, '{:4.0f}'),
     ('block',    'launch__block_size', 1, '{:5.0f}'),
@@ -49,6 +50,8 @@ def main():
     idx = {name: i for i, name in enumerate(head)}
 
     def val(r, metric):
+        if isinstance(metric, tuple):                  # alternatives: the first one present
+            return next((v for v in (val(r, m) for m in metric) if v is not None), None)
         if metric not in idx:
             return None
         v = num(r[idx[metric]])
@@ -96,7 +99,7 @@ def main():
             elif head_ == 'localMB':
                 v = rec['local']/n/1e6 if 'local' in rec else None
             else:
-                v = rec[m]/n*scale if m in rec else None
+                v = rec[m]/n*scale if m in rec else None   # (tuple keys work as dict keys)
             out.append(fmt.format(v) if v is not None else ' '*(len(fmt.format(0)) - 1) + '-')
         line = '{:<44.44s} {:3d} '.format(name, n) + ' '.join(out)
         if npts and 'dram__bytes.sum' in rec:
