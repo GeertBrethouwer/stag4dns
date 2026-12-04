@@ -21,13 +21,16 @@
 ! theta-method and old pressure gradient of the incremental projection):
 !   ru <- u + gdt*N + zdt*ruo + cexp*Ly u + ctot*b - pfac*grad(p),  ruo <- N
 ! so N never goes through memory (2 fields less per component).
-! Each thread steps through z (parallel over x and y, sequential in z), so
-! that the planes k-3..k+3 of the stencil stay in the caches.
+! Loop order (&parallel zmarch): .true. (default) each thread steps through
+! z (parallel over x and y, sequential in z), so that the planes k-3..k+3 of
+! the stencil stay in the caches; .false. one thread per grid point (fewer
+! registers, higher occupancy).  The loop bodies are in mom_[uvw].inc.
 !-----------------------------------------------------------------------
 module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
+  use mod_param, only: zmarch
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
@@ -116,165 +119,70 @@ contains
     pgx = pfac/dx; pgz = pfac/dz; fused = (mode == 1)
     !
     !=========================== u-equation (x-face i, y-centre j, z-centre k)
-    !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
-    do j = 1, ny_
-      do i = 1, nxl_
-        !$acc loop seq
-        do k = 1, nzl_
-          ! --- x: fluxing velocity at x-centres i-1, i, i+1, i+2
-          fm3 = b1*(u(i-2,j,k)+u(i-1,j,k)) - b3*(u(i-3,j,k)+u(i  ,j,k))
-          fm1 = b1*(u(i-1,j,k)+u(i  ,j,k)) - b3*(u(i-2,j,k)+u(i+1,j,k))
-          fp1 = b1*(u(i  ,j,k)+u(i+1,j,k)) - b3*(u(i-1,j,k)+u(i+2,j,k))
-          fp3 = b1*(u(i+1,j,k)+u(i+2,j,k)) - b3*(u(i  ,j,k)+u(i+3,j,k))
-          cx = a1*(fp1*(u(i,j,k)+u(i+1,j,k)) - fm1*(u(i-1,j,k)+u(i,j,k))) &
-             - a3*(fp3*(u(i,j,k)+u(i+3,j,k)) - fm3*(u(i-3,j,k)+u(i,j,k)))
-          cx = 0.5_rp*cx*idx
-          ! --- y: v interpolated in x at y-faces j-2, j-1, j, j+1
-          fm3 = b1*(v(i,j-2,k)+v(i+1,j-2,k)) - b3*(v(i-1,j-2,k)+v(i+2,j-2,k))
-          fm1 = b1*(v(i,j-1,k)+v(i+1,j-1,k)) - b3*(v(i-1,j-1,k)+v(i+2,j-1,k))
-          fp1 = b1*(v(i,j  ,k)+v(i+1,j  ,k)) - b3*(v(i-1,j  ,k)+v(i+2,j  ,k))
-          fp3 = b1*(v(i,j+1,k)+v(i+1,j+1,k)) - b3*(v(i-1,j+1,k)+v(i+2,j+1,k))
-          cy = a1*(fp1*(u(i,j,k)+u(i,j+1,k)) - fm1*(u(i,j-1,k)+u(i,j,k))) &
-             - a3*(fp3*(u(i,j,k)+u(i,j+3,k)) - fm3*(u(i,j-3,k)+u(i,j,k)))
-          cy = 0.5_rp*cy/hc(j)
-          ! --- z: w interpolated in x at z-faces k-2, k-1, k, k+1
-          fm3 = b1*(w(i,j,k-2)+w(i+1,j,k-2)) - b3*(w(i-1,j,k-2)+w(i+2,j,k-2))
-          fm1 = b1*(w(i,j,k-1)+w(i+1,j,k-1)) - b3*(w(i-1,j,k-1)+w(i+2,j,k-1))
-          fp1 = b1*(w(i,j,k  )+w(i+1,j,k  )) - b3*(w(i-1,j,k  )+w(i+2,j,k  ))
-          fp3 = b1*(w(i,j,k+1)+w(i+1,j,k+1)) - b3*(w(i-1,j,k+1)+w(i+2,j,k+1))
-          cz = a1*(fp1*(u(i,j,k)+u(i,j,k+1)) - fm1*(u(i,j,k-1)+u(i,j,k))) &
-             - a3*(fp3*(u(i,j,k)+u(i,j,k+3)) - fm3*(u(i,j,k-3)+u(i,j,k)))
-          cz = 0.5_rp*cz*idz
-          ! --- viscous
-          vb = lyu_bc(1,j)*uwb + lyu_bc(2,j)*uwt
-          vl = 0._rp
+    if (zmarch) then
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do j = 1, ny_
+        do i = 1, nxl_
           !$acc loop seq
-          do m = -nbmax, nbmax
-            vl = vl + lyu(m,j)*u(i,j+m,k)
+          do k = 1, nzl_
+#include "mom_u.inc"
           end do
-          lap = (l0*u(i,j,k) + l1*(u(i+1,j,k)+u(i-1,j,k)) + l2*(u(i+2,j,k)+u(i-2,j,k)) &
-                 + l3*(u(i+3,j,k)+u(i-3,j,k)))*idx2 &
-              + (l0*u(i,j,k) + l1*(u(i,j,k+1)+u(i,j,k-1)) + l2*(u(i,j,k+2)+u(i,j,k-2)) &
-                 + l3*(u(i,j,k+3)+u(i,j,k-3)))*idz2 + yvis*(vl + vb)
-          rn = -(cx+cy+cz) + nu*lap + fx
-          if (fused) then
-            ru(i,j,k) = u(i,j,k) + gdt*rn + zdt*ruo(i,j,k) + cexp*vl + ctot*vb &
-                      - pgx*(a1*(p(i+1,j,k)-p(i,j,k)) - a3*(p(i+2,j,k)-p(i-1,j,k)))
-            ruo(i,j,k) = rn
-          else
-            ru(i,j,k) = rn
-          end if
         end do
       end do
-    end do
+    else
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do k = 1, nzl_
+        do j = 1, ny_
+          do i = 1, nxl_
+#include "mom_u.inc"
+          end do
+        end do
+      end do
+    end if
     !
     !=========================== v-equation (x-centre i, y-face j, z-centre k)
-    !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
-    do j = 1, ny_-1
-      do i = 1, nxl_
-        !$acc loop seq
-        do k = 1, nzl_
-          ! --- x: h*u interpolated in y at x-faces i-2, i-1, i, i+1
-          fm3 = b1*(hc(j)*u(i-2,j,k)+hc(j+1)*u(i-2,j+1,k)) - b3*(hc(j-1)*u(i-2,j-1,k)+hc(j+2)*u(i-2,j+2,k))
-          fm1 = b1*(hc(j)*u(i-1,j,k)+hc(j+1)*u(i-1,j+1,k)) - b3*(hc(j-1)*u(i-1,j-1,k)+hc(j+2)*u(i-1,j+2,k))
-          fp1 = b1*(hc(j)*u(i  ,j,k)+hc(j+1)*u(i  ,j+1,k)) - b3*(hc(j-1)*u(i  ,j-1,k)+hc(j+2)*u(i  ,j+2,k))
-          fp3 = b1*(hc(j)*u(i+1,j,k)+hc(j+1)*u(i+1,j+1,k)) - b3*(hc(j-1)*u(i+1,j-1,k)+hc(j+2)*u(i+1,j+2,k))
-          cx = a1*(fp1*(v(i,j,k)+v(i+1,j,k)) - fm1*(v(i-1,j,k)+v(i,j,k))) &
-             - a3*(fp3*(v(i,j,k)+v(i+3,j,k)) - fm3*(v(i-3,j,k)+v(i,j,k)))
-          cx = 0.5_rp*cx*idx/hf(j)
-          ! --- y: v interpolated in y at y-centres j-1, j, j+1, j+2
-          fm3 = b1*(v(i,j-2,k)+v(i,j-1,k)) - b3*(v(i,j-3,k)+v(i,j  ,k))
-          fm1 = b1*(v(i,j-1,k)+v(i,j  ,k)) - b3*(v(i,j-2,k)+v(i,j+1,k))
-          fp1 = b1*(v(i,j  ,k)+v(i,j+1,k)) - b3*(v(i,j-1,k)+v(i,j+2,k))
-          fp3 = b1*(v(i,j+1,k)+v(i,j+2,k)) - b3*(v(i,j  ,k)+v(i,j+3,k))
-          cy = a1*(fp1*(v(i,j,k)+v(i,j+1,k)) - fm1*(v(i,j-1,k)+v(i,j,k))) &
-             - a3*(fp3*(v(i,j,k)+v(i,j+3,k)) - fm3*(v(i,j-3,k)+v(i,j,k)))
-          cy = 0.5_rp*cy/hf(j)
-          ! --- z: h*w interpolated in y at z-faces k-2, k-1, k, k+1
-          fm3 = b1*(hc(j)*w(i,j,k-2)+hc(j+1)*w(i,j+1,k-2)) - b3*(hc(j-1)*w(i,j-1,k-2)+hc(j+2)*w(i,j+2,k-2))
-          fm1 = b1*(hc(j)*w(i,j,k-1)+hc(j+1)*w(i,j+1,k-1)) - b3*(hc(j-1)*w(i,j-1,k-1)+hc(j+2)*w(i,j+2,k-1))
-          fp1 = b1*(hc(j)*w(i,j,k  )+hc(j+1)*w(i,j+1,k  )) - b3*(hc(j-1)*w(i,j-1,k  )+hc(j+2)*w(i,j+2,k  ))
-          fp3 = b1*(hc(j)*w(i,j,k+1)+hc(j+1)*w(i,j+1,k+1)) - b3*(hc(j-1)*w(i,j-1,k+1)+hc(j+2)*w(i,j+2,k+1))
-          cz = a1*(fp1*(v(i,j,k)+v(i,j,k+1)) - fm1*(v(i,j,k-1)+v(i,j,k))) &
-             - a3*(fp3*(v(i,j,k)+v(i,j,k+3)) - fm3*(v(i,j,k-3)+v(i,j,k)))
-          cz = 0.5_rp*cz*idz/hf(j)
-          ! --- viscous
-          vl = 0._rp
+    if (zmarch) then
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do j = 1, ny_-1
+        do i = 1, nxl_
           !$acc loop seq
-          do m = -nbmax, nbmax
-            vl = vl + lyv(m,j)*v(i,j+m,k)
+          do k = 1, nzl_
+#include "mom_v.inc"
           end do
-          lap = (l0*v(i,j,k) + l1*(v(i+1,j,k)+v(i-1,j,k)) + l2*(v(i+2,j,k)+v(i-2,j,k)) &
-                 + l3*(v(i+3,j,k)+v(i-3,j,k)))*idx2 &
-              + (l0*v(i,j,k) + l1*(v(i,j,k+1)+v(i,j,k-1)) + l2*(v(i,j,k+2)+v(i,j,k-2)) &
-                 + l3*(v(i,j,k+3)+v(i,j,k-3)))*idz2 + yvis*vl
-          rn = -(cx+cy+cz) + nu*lap
-          if (fused) then
-            gp = 0._rp
-            !$acc loop seq
-            do m = -nbmax, nbmax
-              gp = gp + gpt(m,j)*p(i,j+m,k)
-            end do
-            rv(i,j,k) = v(i,j,k) + gdt*rn + zdt*rvo(i,j,k) + cexp*vl - pfac*gp
-            rvo(i,j,k) = rn
-          else
-            rv(i,j,k) = rn
-          end if
         end do
       end do
-    end do
+    else
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do k = 1, nzl_
+        do j = 1, ny_-1
+          do i = 1, nxl_
+#include "mom_v.inc"
+          end do
+        end do
+      end do
+    end if
     !
     !=========================== w-equation (x-centre i, y-centre j, z-face k)
-    !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
-    do j = 1, ny_
-      do i = 1, nxl_
-        !$acc loop seq
-        do k = 1, nzl_
-          ! --- x: u interpolated in z at x-faces i-2, i-1, i, i+1
-          fm3 = b1*(u(i-2,j,k)+u(i-2,j,k+1)) - b3*(u(i-2,j,k-1)+u(i-2,j,k+2))
-          fm1 = b1*(u(i-1,j,k)+u(i-1,j,k+1)) - b3*(u(i-1,j,k-1)+u(i-1,j,k+2))
-          fp1 = b1*(u(i  ,j,k)+u(i  ,j,k+1)) - b3*(u(i  ,j,k-1)+u(i  ,j,k+2))
-          fp3 = b1*(u(i+1,j,k)+u(i+1,j,k+1)) - b3*(u(i+1,j,k-1)+u(i+1,j,k+2))
-          cx = a1*(fp1*(w(i,j,k)+w(i+1,j,k)) - fm1*(w(i-1,j,k)+w(i,j,k))) &
-             - a3*(fp3*(w(i,j,k)+w(i+3,j,k)) - fm3*(w(i-3,j,k)+w(i,j,k)))
-          cx = 0.5_rp*cx*idx
-          ! --- y: v interpolated in z at y-faces j-2, j-1, j, j+1
-          fm3 = b1*(v(i,j-2,k)+v(i,j-2,k+1)) - b3*(v(i,j-2,k-1)+v(i,j-2,k+2))
-          fm1 = b1*(v(i,j-1,k)+v(i,j-1,k+1)) - b3*(v(i,j-1,k-1)+v(i,j-1,k+2))
-          fp1 = b1*(v(i,j  ,k)+v(i,j  ,k+1)) - b3*(v(i,j  ,k-1)+v(i,j  ,k+2))
-          fp3 = b1*(v(i,j+1,k)+v(i,j+1,k+1)) - b3*(v(i,j+1,k-1)+v(i,j+1,k+2))
-          cy = a1*(fp1*(w(i,j,k)+w(i,j+1,k)) - fm1*(w(i,j-1,k)+w(i,j,k))) &
-             - a3*(fp3*(w(i,j,k)+w(i,j+3,k)) - fm3*(w(i,j-3,k)+w(i,j,k)))
-          cy = 0.5_rp*cy/hc(j)
-          ! --- z: w interpolated in z at z-centres k-1, k, k+1, k+2
-          fm3 = b1*(w(i,j,k-2)+w(i,j,k-1)) - b3*(w(i,j,k-3)+w(i,j,k  ))
-          fm1 = b1*(w(i,j,k-1)+w(i,j,k  )) - b3*(w(i,j,k-2)+w(i,j,k+1))
-          fp1 = b1*(w(i,j,k  )+w(i,j,k+1)) - b3*(w(i,j,k-1)+w(i,j,k+2))
-          fp3 = b1*(w(i,j,k+1)+w(i,j,k+2)) - b3*(w(i,j,k  )+w(i,j,k+3))
-          cz = a1*(fp1*(w(i,j,k)+w(i,j,k+1)) - fm1*(w(i,j,k-1)+w(i,j,k))) &
-             - a3*(fp3*(w(i,j,k)+w(i,j,k+3)) - fm3*(w(i,j,k-3)+w(i,j,k)))
-          cz = 0.5_rp*cz*idz
-          ! --- viscous (spanwise wall velocity = 0)
-          vl = 0._rp
+    if (zmarch) then
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do j = 1, ny_
+        do i = 1, nxl_
           !$acc loop seq
-          do m = -nbmax, nbmax
-            vl = vl + lyu(m,j)*w(i,j+m,k)
+          do k = 1, nzl_
+#include "mom_w.inc"
           end do
-          lap = (l0*w(i,j,k) + l1*(w(i+1,j,k)+w(i-1,j,k)) + l2*(w(i+2,j,k)+w(i-2,j,k)) &
-                 + l3*(w(i+3,j,k)+w(i-3,j,k)))*idx2 &
-              + (l0*w(i,j,k) + l1*(w(i,j,k+1)+w(i,j,k-1)) + l2*(w(i,j,k+2)+w(i,j,k-2)) &
-                 + l3*(w(i,j,k+3)+w(i,j,k-3)))*idz2 + yvis*vl
-          rn = -(cx+cy+cz) + nu*lap
-          if (fused) then
-            rw(i,j,k) = w(i,j,k) + gdt*rn + zdt*rwo(i,j,k) + cexp*vl &
-                      - pgz*(a1*(p(i,j,k+1)-p(i,j,k)) - a3*(p(i,j,k+2)-p(i,j,k-1)))
-            rwo(i,j,k) = rn
-          else
-            rw(i,j,k) = rn
-          end if
         end do
       end do
-    end do
+    else
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do k = 1, nzl_
+        do j = 1, ny_
+          do i = 1, nxl_
+#include "mom_w.inc"
+          end do
+        end do
+      end do
+    end if
   end subroutine mom_core
   !
   ! Boussinesq buoyancy of one scalar: (ru,rv,rw) += f*s, f = -ri*gvec, with s interpolated

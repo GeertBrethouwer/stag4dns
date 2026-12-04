@@ -17,7 +17,7 @@
 !   * transpose_lib: 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'; HiCHAN's
 !     'cudecomp'/'diezdecomp' mean 'auto' here
 !   * extensions: uwall_bot, uwall_top (&physics, Couette flow);
-!     sinit(n) = 'mode' with smode_file (&scalars)
+!     sinit(n) = 'mode' with smode_file (&scalars); zmarch (&parallel, loop order of the rhs kernels)
 !-----------------------------------------------------------------------
 module mod_param
   use mpi
@@ -97,6 +97,9 @@ module mod_param
   character(len=12) :: transpose_lib = 'auto'      ! 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'
   character(len=8)  :: transpose_prec = 'double'
   integer :: cudecomp_t_backend = 0
+  ! stag4dns extension: loop order of the momentum and scalar right-hand-side kernels on the GPU:
+  ! .true. = each thread steps through z (parallel over x and y), .false. = one thread per point
+  logical :: zmarch = .true.
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
   !
   ! derived quantities
@@ -135,7 +138,7 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d
+                        cudecomp_enable_nvshmem, fft_2d, zmarch
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -222,6 +225,7 @@ contains
     end do
     if (is_buoyant) write(*,fr) 'gravity direction (unit vector)', gvec
     write(*,f1) 'output directory', trim(data_dir)
+    if (.not. zmarch) write(*,'(a)') '  rhs kernels: one thread per grid point (zmarch = .false.)'
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

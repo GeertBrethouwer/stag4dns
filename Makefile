@@ -42,11 +42,17 @@ DEFINES  :=
 INCS     :=
 LIBS     :=
 COBJ     :=
+RHS_MAXREG ?= 0
 
 ifeq ($(strip $(GPU)),1)
   # NVIDIA HPC SDK (nvfortran): OpenACC on the GPU, cuFFT
   FFLAGS  ?= -O3 -fast
-  FFLAGS  += -cpp -acc -cuda -gpu=$(GPU_CC) -Minfo=accel
+  FFLAGS  += -cpp -acc -cuda -gpu=$(GPU_CC)$(GPU_XOPT) -Minfo=accel
+  # RHS_MAXREG=n: register limit of the GPU kernels of mod_rhs (momentum right-hand side) only, e.g.
+  #   make CONFIG=configs/arrhenius.mk RHS_MAXREG=128      (0 or empty: no limit)
+  ifneq ($(filter-out 0,$(strip $(RHS_MAXREG))),)
+    $(BUILDDIR)/mod_rhs.o: private GPU_XOPT = ,maxregcount:$(strip $(RHS_MAXREG))
+  endif
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
   ifeq ($(strip $(NCCL)),1)
@@ -98,7 +104,7 @@ $(BUILDDIR):
 
 # processor type + compiler settings of the build (rebuild everything when they change)
 STAMP := $(BUILDDIR)/.arch
-STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS)
+STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS) rhs_maxreg=$(strip $(RHS_MAXREG))
 $(STAMP): FORCE | $(BUILDDIR)
 	@echo '$(STAMPTXT)' | cmp -s - $@ || echo '$(STAMPTXT)' > $@
 FORCE:
@@ -122,9 +128,9 @@ $(BUILDDIR)/mod_decomp.o:   $(BUILDDIR)/mod_types.o $(BUILDDIR)/mod_param.o
 $(BUILDDIR)/mod_grid.o:     $(BUILDDIR)/mod_param.o $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_fft.o:      $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_poisson.o:  $(BUILDDIR)/mod_fft.o $(BUILDDIR)/mod_grid.o $(BUILDDIR)/mod_timer.o
-$(BUILDDIR)/mod_rhs.o:      $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o
+$(BUILDDIR)/mod_rhs.o:      $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/mom_u.inc src/mom_v.inc src/mom_w.inc
 $(BUILDDIR)/mod_implicit.o: $(BUILDDIR)/mod_decomp.o
-$(BUILDDIR)/mod_scalar.o:   $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o
+$(BUILDDIR)/mod_scalar.o:   $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/scal_rhs.inc
 $(BUILDDIR)/mod_diag.o:     $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_stats.o:    $(BUILDDIR)/mod_grid.o
 $(BUILDDIR)/mod_io.o:       $(BUILDDIR)/mod_decomp.o
