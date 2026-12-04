@@ -1,0 +1,161 @@
+#!/bin/bash
+#
+# Profile of stag4dns on one Arrhenius GPU node (4 x GH200): Nsight Systems (where the time of a step goes, per
+# GPU kernel) and Nsight Compute (why the main kernels take that long). Only MPI rank 0 is profiled; the other
+# ranks run normally.
+#
+# Submit from the run directory of the case to profile (its input.nml and restart are used; nothing in it is
+# changed or overwritten: the profile runs write only into profile_<jobid>/):
+#   sbatch -A <your-project> $HOME/stag4dns/examples/arrhenius_profile.sh
+# Then send profile_<jobid>/profile_summary.txt (a few hundred lines). The full reports (.nsys-rep, .ncu-rep)
+# are in the same directory and can be opened in the Nsight GUIs.
+#
+# Settings (environment, e.g. sbatch --export=ALL,NSTEP_NSYS=30 ...):
+#   NSTEP_NSYS  time steps of the Nsight Systems run (default 20)
+#   NCU_COUNT   kernel launches measured by Nsight Compute (default 26: two RK stages of the kernels below)
+#   NCU_SET     Nsight Compute section set (default full)
+#   KERNELS     regular expression of the kernels for Nsight Compute
+#
+#SBATCH -J s4prof
+##SBATCH -A naiss20XX-X-XX-gpu     # your project (or sbatch -A ...)
+#SBATCH -p gpu
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=4
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-task=72
+#SBATCH -t 01:00:00
+
+module load GPU/buildenv-nvhpc/25.9-cu13.0
+
+S4=${S4:-$HOME/stag4dns}
+NSTEP_NSYS=${NSTEP_NSYS:-20}
+NCU_COUNT=${NCU_COUNT:-26}
+NCU_SET=${NCU_SET:-full}
+KERNELS=${KERNELS:-'momentum_rhs|cn_rhs|helmholtz_y|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
+
+# ---- environment as in arrhenius_job.sh (one node)
+NNODES=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-1}}
+[ "$NNODES" -eq 1 ] || { echo "this script is for one node"; exit 1; }
+export OMP_NUM_THREADS=1 UCX_MEMTYPE_CACHE=n NCCL_DEBUG=WARN
+export OMPI_MCA_btl=^ofi OMPI_MCA_mtl=^ofi
+NCCL_TASK_ENV="NCCL_NET_PLUGIN=none NCCL_NET=Socket"
+
+RUN=$SLURM_SUBMIT_DIR
+OUT=$RUN/profile_${SLURM_JOB_ID:-$$}
+mkdir -p $OUT/nsys/data $OUT/ncu/data
+SUM=$OUT/profile_summary.txt
+exec > >(tee -a $OUT/job.log) 2>&1
+[ -f $RUN/input.nml ] || { echo "no input.nml in $RUN"; exit 1; }
+
+# ---- build; the GPU kernel information of the compiler (-Minfo=accel) of the main modules goes to minfo.txt
+touch $S4/src/mod_rhs.f90 $S4/src/mod_implicit.f90 $S4/src/mod_poisson.f90 $S4/src/stag4dns.f90
+if ! (cd $S4 && make -j 16 CONFIG=configs/arrhenius.mk) > $OUT/build.log 2>&1; then
+  echo "building stag4dns FAILED ($OUT/build.log):"; tail -30 $OUT/build.log; exit 1
+fi
+grep -v '^mpifort\|^mpicc' $OUT/build.log > $OUT/minfo.txt
+
+# ---- profilers (from the NVIDIA HPC SDK module, or on the PATH)
+find_tool() {
+  local t=$1 p
+  p=$(command -v $t 2>/dev/null) && { echo $p; return; }
+  for d in ${NVHPC_ROOT:-} ${NVHPC:-} $(dirname $(dirname $(command -v nvfortran)) 2>/dev/null)/..; do
+    p=$(ls -d $d/profilers/Nsight_*/{bin,target-linux-sbsa-armv8,}/$t 2>/dev/null | head -1)
+    [ -n "$p" ] && [ -x "$p" ] && { echo $p; return; }
+  done
+}
+NSYS=$(find_tool nsys); NCU=$(find_tool ncu)
+echo "nsys: ${NSYS:-NOT FOUND}"; echo "ncu:  ${NCU:-NOT FOUND}"
+[ -n "$NSYS$NCU" ] || { echo "no Nsight tools found (module GPU/buildenv-nvhpc/25.9-cu13.0)"; exit 1; }
+
+# ---- input files of the profile runs: few steps, no restart/stats/sample output, timers on,
+#      restart read from the run directory
+RF=$(python3 $S4/tools/nml_set.py $RUN/input.nml --get init:restart_file); RF=${RF:-restart}
+case $RF in /*) ;; *) RF=$RUN/$RF ;; esac
+IT=$(python3 $S4/tools/nml_set.py $RUN/input.nml --get init:init_type)
+[ "$IT" = restart ] || echo "NOTE: init_type = '$IT' (not 'restart'): the profile is of the first steps from that initial condition"
+mknml() {   # mknml <dir> <nstep>
+  python3 $S4/tools/nml_set.py $RUN/input.nml $1/input.nml time:nstep=$2 "init:restart_file='$RF'" \
+    "output:data_dir='data'" output:iout_restart=0 output:iout_save_stats=0 output:iout_samples=0 \
+    output:tout_samples=0.0 output:iout_field=0 output:timing=.true. output:timing_sync=.true.
+}
+mknml $OUT/nsys $NSTEP_NSYS
+mknml $OUT/ncu 1
+
+# profiler (command in PROF) on rank 0 only
+cat > $OUT/rank0.sh << 'EOF'
+#!/bin/bash
+if [ "${SLURM_PROCID:-0}" = 0 ]; then exec $PROF "$@"; else exec "$@"; fi
+EOF
+chmod +x $OUT/rank0.sh
+
+NPTS=$(awk 'NR==2{print $1*($2-1)*$3/4}' ${RF%.bin}.hdr 2>/dev/null)   # grid points per rank (4 ranks)
+
+{
+echo "stag4dns profile, job ${SLURM_JOB_ID:-}, $(date), node $(hostname)"
+echo "stag4dns $(cd $S4 && git log -1 --format='%h %s' 2>/dev/null)"
+echo "run directory $RUN"
+nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,clocks.max.mem --format=csv,noheader | head -1
+} > $SUM
+
+# ---- 1. Nsight Systems: NSTEP_NSYS steps, kernel time summary of rank 0
+if [ -n "$NSYS" ]; then
+  echo "== Nsight Systems, $NSTEP_NSYS steps"
+  cd $OUT/nsys
+  export PROF="$NSYS profile -o $OUT/nsys/rank0 --force-overwrite true -t cuda,openacc,nvtx --sample=none --cpuctxsw=none"
+  srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $S4/stag4dns > run.log 2>&1
+  echo "  exit code $?; $OUT/nsys/run.log"
+  {
+  echo; echo "==================== 1. stag4dns timers ($NSTEP_NSYS steps, under Nsight Systems) ===================="
+  sed -n '/wall-clock time per time step:/,$p' run.log | grep -v '^NCCL version'
+  echo; echo "==================== 2. GPU kernels of rank 0 (Nsight Systems, $NSTEP_NSYS steps) ===================="
+  if [ -f rank0.nsys-rep ]; then
+    # report names of recent nsys versions, else the older ones
+    K=$($NSYS stats -q -r cuda_gpu_kern_sum rank0.nsys-rep 2>/dev/null)
+    [ -n "$K" ] || K=$($NSYS stats -q -r gpukernsum rank0.nsys-rep 2>&1)
+    echo "$K" | head -60
+    K=$($NSYS stats -q -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>/dev/null)
+    [ -n "$K" ] || K=$($NSYS stats -q -r gpumemtimesum rank0.nsys-rep 2>/dev/null)
+    echo; echo "$K" | head -20
+  else
+    echo "no report: see $OUT/nsys/run.log"; tail -20 run.log
+  fi
+  } >> $SUM
+fi
+
+# ---- 2. Nsight Compute: the main kernels of one step
+if [ -n "$NCU" ]; then
+  echo "== Nsight Compute, set $NCU_SET, $NCU_COUNT launches of: $KERNELS"
+  cd $OUT/ncu
+  export PROF="$NCU --set $NCU_SET -k regex:$KERNELS -c $NCU_COUNT --import-source no -f -o $OUT/ncu/rank0"
+  srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $S4/stag4dns > run.log 2>&1
+  echo "  exit code $?; $OUT/ncu/run.log"
+  {
+  echo; echo "==================== 3. main kernels (Nsight Compute, rank 0, $NPTS points per rank) ===================="
+  if [ -f rank0.ncu-rep ]; then
+    M=gpu__time_duration.sum,dram__bytes.sum,dram__bytes_read.sum,dram__bytes_write.sum
+    M=$M,dram__throughput.avg.pct_of_peak_sustained_elapsed,sm__throughput.avg.pct_of_peak_sustained_elapsed
+    M=$M,launch__registers_per_thread,launch__block_size,launch__grid_size
+    M=$M,sm__warps_active.avg.pct_of_peak_sustained_active,sm__maximum_warps_per_active_cycle_pct
+    M=$M,l1tex__t_sector_hit_rate.pct,lts__t_sector_hit_rate.pct
+    M=$M,smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct
+    M=$M,l1tex__t_bytes_pipe_lsu_mem_local_op_ld.sum,l1tex__t_bytes_pipe_lsu_mem_local_op_st.sum
+    $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
+    python3 $S4/tools/ncu_summary.py metrics.csv $NPTS || { echo "(summary failed)"; head -5 metrics.err; }
+    $NCU -i rank0.ncu-rep --page details > $OUT/ncu_details.txt 2>&1
+    echo; echo "---- per kernel: launch, occupancy and speed-of-light sections (all: $OUT/ncu_details.txt)"
+    grep -E '^  [A-Za-z_].*\(|Section: (GPU Speed Of Light|Launch Statistics|Occupancy)|Duration|DRAM Throughput|Memory Throughput|Compute \(SM\) Throughput|Registers Per Thread|Block Size|Achieved Occupancy|Theoretical Occupancy|Block Limit Registers|Shared Memory Configuration Size|L1/TEX Hit Rate|L2 Hit Rate|  (OPT|WRN) ' \
+      $OUT/ncu_details.txt | cut -c1-160 | head -400
+  else
+    echo "no report: see $OUT/ncu/run.log"
+    grep -iE 'ERR_NVGPUCTRPERM|permission|==ERROR==|==WARNING==' run.log | sort -u | head -10
+  fi
+  } >> $SUM
+fi
+
+# ---- compiler information of the kernels
+{
+echo; echo "==================== 4. compiler (-Minfo=accel) of the main routines ===================="
+awk '/^(momentum_rhs|cn_rhs|helmholtz_y|helmholtz_y2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(momentum_rhs|cn_rhs|helmholtz_y|helmholtz_y2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
+} >> $SUM
+
+echo "done: send $SUM"

@@ -188,7 +188,7 @@ contains
     integer :: n
     character(len=*), parameter :: f1 = '(1x,a,t38,a)', fi = '(1x,a,t38,3(i0,:,1x))', fr = '(1x,a,t38,4(es12.5,:,1x))'
     write(*,'(a)') ' =============================== stag4dns run set-up ==============================='
-    write(*,fi) 'grid points nx, ny (walls incl.), nz', nx, ny, nz
+    write(*,fi) 'grid points nx, ny (with walls), nz', nx, ny, nz
     write(*,fr) 'box lx, lz (half-height h = 1)', lx, lz
     write(*,f1) 'wall-normal grid', trim(grid_type)
     if (trim(grid_type) == 'tanh') write(*,fr) '  stretching alpha_s', grid_alpha
@@ -210,7 +210,7 @@ contains
     else
       write(*,fr) 'adaptive time step, cfl, cfl_visc', cfl, cfl_visc
     end if
-    write(*,fi) 'Runge-Kutta stages (RK3)', rk_stages
+    write(*,fi) 'low-storage RK3, stages', rk_stages
     write(*,fi) 'nstep (steps of this run)', nstep
     if (tmax < huge(1._rp)) write(*,fr) 'tmax', tmax
     write(*,f1) 'initial condition', trim(init_type)

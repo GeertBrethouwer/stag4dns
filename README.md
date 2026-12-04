@@ -48,6 +48,8 @@ tools/os_mode.py     Orr-Sommerfeld mode -> mode.in (HiCHAN format, same options
 tools/os_smode.py    scalar eigenmode in Poiseuille flow -> smode.in
 tools/check_mode.py  growth rate of E_mode (log.dat) vs Orr-Sommerfeld
 tools/check_smode.py decay rate / phase speed of a scalar mode from the time samples
+tools/nml_set.py     copy of input.nml with items overridden (used by examples/arrhenius_profile.sh)
+tools/ncu_summary.py compact table of an Nsight Compute metrics export
 configs/             arrhenius.mk, generic_gpu.mk (make CONFIG=...)
 examples/            ts_wave, ts_wave_7500, scalar_check, vertical_channel, rayleigh_benard, scalar_mode,
                      startup, retau180 (input.nml, check scripts); arrhenius_job.sh
@@ -219,7 +221,9 @@ The last column is with contiguous z-FFTs, one shared factorisation for u and w 
 - One MPI rank per GPU. Use `p1 = 1` (slab Poisson solver; also needs `nx` divisible by `p2`, otherwise the pencil path is used). The number of GPUs must be such that `nz/p2` (≥ 3) and `(ny-1)/p2` are integers (powers of two for the usual grids).
 - Memory: about 23 full 3D real64 arrays plus cuFFT work space, about 185–200 B per grid point (2048 × 321 × 1536: about 47 GB per GPU on 4 GPUs).
 - `rk_stages = 4` with `cfl = 2.2` (the same fraction of its stability limit √8 as `cfl = 1.35` of √3): 4/3 of the work per step, about 1.7 × larger Δt; same accuracy on the TS wave.
-- Next candidates: the momentum RHS, RK update and implicit kernels (2.5–4 × above what their memory traffic needs: profile with Nsight Compute first), single-precision all-to-alls for the pressure increment.
+- Measured with the slab Poisson solver: 0.63 s per step, 150 s per time unit (all-to-alls 16 % of a step, own GPU kernels about two thirds).
+- Next candidates: the momentum RHS, RK update and implicit kernels (2.5–4 × above what their memory traffic needs), single-precision all-to-alls for the pressure increment.
+- Profiling: `examples/arrhenius_profile.sh`, submitted from a run directory, runs the case for a few steps under Nsight Systems (kernel times of rank 0) and Nsight Compute (DRAM traffic, bandwidth, registers, occupancy, cache hit rates and coalescing of the main kernels) and writes `profile_<jobid>/profile_summary.txt`. The run directory is not changed (no restart or statistics output; `tools/nml_set.py` makes the modified input file).
 
 ## Limitations and possible extensions
 
