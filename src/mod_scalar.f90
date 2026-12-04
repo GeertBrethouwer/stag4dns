@@ -65,10 +65,12 @@ contains
     real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, lap, uc
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
-    !$acc parallel loop collapse(3) default(present) private(cx, cy, cz, vl, lap, uc)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
+    ! each thread steps through z (the planes of the stencil stay in the caches)
+    !$acc parallel loop gang vector collapse(2) default(present) private(cx, cy, cz, vl, lap, uc)
+    do j = 1, ny_
+      do i = 1, nxl_
+        !$acc loop seq
+        do k = 1, nzl_
           ! s at the centre i: fluxing u at faces i (+1/2), i-1 (-1/2), i+1 (+3/2), i-2 (-3/2)
           cx = a1*(u(i,j,k)*(s(i,j,k)+s(i+1,j,k)) - u(i-1,j,k)*(s(i-1,j,k)+s(i,j,k))) &
              - a3*(u(i+1,j,k)*(s(i,j,k)+s(i+3,j,k)) - u(i-2,j,k)*(s(i-3,j,k)+s(i,j,k)))

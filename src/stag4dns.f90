@@ -46,6 +46,7 @@ program stag4dns
   call decomp_init(nx, ny_pts-1, nz, pdims(1), pdims(2))
   call grid_init()
   call poisson_init()
+  call implicit_init()
   nst = rk_stages
   !
   allocate(u  (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), v  (1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), &
@@ -149,11 +150,25 @@ program stag4dns
     do s = 1, nst
       beta = rk_gam(s) + rk_zet(s)
       call tic('rhs')
-      call momentum_rhs(u, v, w, ru, rv, rw, hc, hf, lyu, lyu_bc, lyv, dx, dz, visc, fx, &
-                        uwall_bot, uwall_top, yvis)
-      do n = 1, nscal
-        if (ri(n) /= 0._rp) call add_buoyancy(ru, rv, rw, sc(:,:,:,n), -ri(n)*gvec)
-      end do
+      if (visc_theta > 0._rp) then
+        ! fused: N, RK update, explicit part of the theta-method and old pressure gradient (incremental
+        ! projection) -> right-hand side of the y-solves in ru, rv, rw; ruo, rvo, rwo <- N
+        ctot = beta*dtc*visc; cexp = (1._rp-visc_theta)*ctot
+        call momentum_rhs_imp(u, v, w, ru, rv, rw, ruo, rvo, rwo, p, gpt, hc, hf, lyu, lyu_bc, lyv, dx, dz, &
+                              visc, fx, uwall_bot, uwall_top, rk_gam(s)*dtc, rk_zet(s)*dtc, cexp, ctot, beta*dtc)
+        do n = 1, nscal   ! buoyancy B: rhs += gamma*dt*B, N += B
+          if (ri(n) /= 0._rp) then
+            call add_buoyancy(ru, rv, rw, sc(:,:,:,n), -ri(n)*rk_gam(s)*dtc*gvec)
+            call add_buoyancy(ruo, rvo, rwo, sc(:,:,:,n), -ri(n)*gvec)
+          end if
+        end do
+      else
+        call momentum_rhs(u, v, w, ru, rv, rw, hc, hf, lyu, lyu_bc, lyv, dx, dz, visc, fx, &
+                          uwall_bot, uwall_top, yvis)
+        do n = 1, nscal
+          if (ri(n) /= 0._rp) call add_buoyancy(ru, rv, rw, sc(:,:,:,n), -ri(n)*gvec)
+        end do
+      end if
       call toc('rhs')
       ! scalars: advanced with the velocity of the same substage (before it is updated)
       if (nscal > 0) call tic('scalars')
@@ -165,25 +180,21 @@ program stag4dns
           ctot = beta*dtc*diff(n)
           call theta_rhs_s(sc(:,:,:,n), rs(:,:,:,n), rso(:,:,:,n), lys(:,:,n), lysbc(:,:,n), rk_gam(s)*dtc, &
                            rk_zet(s)*dtc, (1._rp-scal_theta(n))*ctot, ctot, sval_bot(n), sval_top(n))
-          call helmholtz_y(sc(:,:,:,n), lys(:,:,n), 1, ny, 1, ny, scal_theta(n)*ctot, band_wk)
+          call helmholtz_y(sc(:,:,:,n), lys(:,:,n), 1, ny, 1, ny, scal_theta(n)*ctot)
         else
           call rk_update_s(n, rk_gam(s), rk_zet(s))
         end if
         call update_bcs_s(sc(:,:,:,n), sbc_bot(n), sbc_top(n), sval_bot(n), sval_top(n), yc)
       end do
       if (nscal > 0) call toc('scalars')
-      call tic('rk_update')
       if (visc_theta > 0._rp) then
-        ctot = beta*dtc*visc; cexp = (1._rp-visc_theta)*ctot; cimp = visc_theta*ctot
-        ! incremental pressure correction: the old pressure gradient is subtracted in the predictor (cn_rhs)
-        call cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, rk_gam(s)*dtc, rk_zet(s)*dtc, &
-                    cexp, ctot, uwall_bot, uwall_top, p, gpt, dx, dz, beta*dtc)
-        call toc('rk_update')
+        cimp = visc_theta*beta*dtc*visc
         call tic('implicit_y')
-        call helmholtz_y2(u, w, lyu, 1, ny, 1, ny, cimp, band_wk)   ! u and w: same operator, one factorisation
-        call helmholtz_y(v, lyv, 0, ny, 1, ny-1, cimp, band_wk)
+        call helmholtz_oop2(ru, rw, u, w, lyu, 1, ny, 1, ny, cimp)   ! u and w: same operator
+        call helmholtz_oop(rv, v, lyv, 0, ny, 1, ny-1, cimp)
         call toc('implicit_y')
       else
+        call tic('rk_update')
         call rk_update(rk_gam(s), rk_zet(s))
         call toc('rk_update')
       end if
@@ -349,7 +360,7 @@ contains
   end subroutine project
   !
   ! incremental version: phi = p(new) - p(old), u = u* - fac*grad(phi), p = p + phi
-  ! (ru, no longer needed after cn_rhs, holds phi with halos)
+  ! (ru, no longer needed after the y-solves, holds phi with halos)
   subroutine project_incremental(fac)
     real(rp), intent(in) :: fac
     integer :: i, j, k, nxl_, nzl_, ny_

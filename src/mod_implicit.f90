@@ -11,201 +11,159 @@
 ! Ly: 4th-order wall-normal Laplacian table (lyu at centres for u,w;
 !     lyv at interior faces for v), b: wall-velocity contribution of Ly
 !     (only for u: moving walls; known at both time levels).
-! Each (x,z) column gives a banded system (half-bandwidth <= 4) solved
-! directly without pivoting (one GPU thread per column, coalesced in i);
-! I - c*Ly has a real spectrum >= 1 (Ly has real negative eigenvalues).
-! The divergence-free projection follows as in the explicit scheme.
+! Every (x,z) column has the SAME banded matrix I - c*Ly (half-bandwidth
+! <= 4; the tables depend on y only): it is factorised once per call
+! (LU without pivoting, a table of ny x 9 numbers, on the host), and each
+! column is then solved by one GPU thread (coalesced in i) with the last
+! four values kept in registers.  I - c*Ly has a real spectrum >= 1 (Ly has
+! real negative eigenvalues).  The right-hand side is assembled in the
+! momentum kernel (mod_rhs, fused with the RK update and the old pressure
+! gradient); the divergence-free projection follows as in the explicit scheme.
 !-----------------------------------------------------------------------
 module mod_implicit
   use mod_types
   use mod_decomp
   implicit none
   private
-  public :: cn_rhs, helmholtz_y, helmholtz_y2
+  public :: implicit_init, helmholtz_y, helmholtz_oop, helmholtz_oop2
+  ! LU factors of I - c*A for the rows ja..jz: ft(m<0,j) multipliers of L, ft(0,j) = 1/pivot,
+  ! ft(n>0,j) = U(j,j+n)/pivot; zero where the band leaves ja..jz
+  real(rp), allocatable :: ft(:,:)
 contains
   !
-  ! right-hand side of the theta substage, stored in place into u, v, w;
-  ! ruo, rvo, rwo are used as scratch and finally set to the new N
-  ! cexp = (1-theta)*beta*dt*nu, ctot = beta*dt*nu; the old pressure gradient
-  ! (incremental projection) is subtracted here as well: - pfac*grad(p), pfac = beta*dt
-  subroutine cn_rhs(u, v, w, ru, rv, rw, ruo, rvo, rwo, lyu, lyu_bc, lyv, gdt, zdt, cexp, ctot, uwb, uwt, &
-                    p, gpt, dx, dz, pfac)
-    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, ruo, rvo, rwo
-    real(rp), intent(in),    dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, rv, rw
-    real(rp), intent(in) :: lyu(-nbmax:nbmax,1:ny), lyu_bc(2,1:ny), lyv(-nbmax:nbmax,0:ny)
-    real(rp), intent(in) :: gdt, zdt, cexp, ctot, uwb, uwt
-    real(rp), intent(in) :: p(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), gpt(-nbmax:nbmax,0:ny), dx, dz, pfac
-    integer  :: i, j, k, m, nxl_, nzl_, ny_
-    real(rp) :: su, sv, sw, fx, fz, gp
-    nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    ! increment (reads u,v,w columns, writes only the scratch arrays)
-    !$acc parallel loop collapse(3) default(present) private(su, sv, sw)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          su = 0._rp
-          sw = 0._rp
-          !$acc loop seq
-          do m = -nbmax, nbmax
-            su = su + lyu(m,j)*u(i,j+m,k)
-            sw = sw + lyu(m,j)*w(i,j+m,k)
-          end do
-          ruo(i,j,k) = gdt*ru(i,j,k) + zdt*ruo(i,j,k) + cexp*su + ctot*(lyu_bc(1,j)*uwb + lyu_bc(2,j)*uwt)
-          rwo(i,j,k) = gdt*rw(i,j,k) + zdt*rwo(i,j,k) + cexp*sw
-          if (j < ny_) then
-            sv = 0._rp
-            !$acc loop seq
-            do m = -nbmax, nbmax
-              sv = sv + lyv(m,j)*v(i,j+m,k)
-            end do
-            rvo(i,j,k) = gdt*rv(i,j,k) + zdt*rvo(i,j,k) + cexp*sv
-          end if
-        end do
-      end do
-    end do
-    ! add to the old velocity minus the old pressure gradient; keep N for the next substage
-    fx = pfac/dx; fz = pfac/dz
-    !$acc parallel loop collapse(3) default(present) private(gp)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          u(i,j,k) = u(i,j,k) + ruo(i,j,k) - fx*(a1*(p(i+1,j,k)-p(i,j,k)) - a3*(p(i+2,j,k)-p(i-1,j,k)))
-          ruo(i,j,k) = ru(i,j,k)
-          w(i,j,k) = w(i,j,k) + rwo(i,j,k) - fz*(a1*(p(i,j,k+1)-p(i,j,k)) - a3*(p(i,j,k+2)-p(i,j,k-1)))
-          rwo(i,j,k) = rw(i,j,k)
-          if (j < ny_) then
-            gp = 0._rp
-            !$acc loop seq
-            do m = -nbmax, nbmax
-              gp = gp + gpt(m,j)*p(i,j+m,k)
-            end do
-            v(i,j,k) = v(i,j,k) + rvo(i,j,k) - pfac*gp
-            rvo(i,j,k) = rv(i,j,k)
-          end if
-        end do
-      end do
-    end do
-  end subroutine cn_rhs
+  subroutine implicit_init()
+    if (nbmax /= 4) call abort_run('mod_implicit: the column solvers assume nbmax = 4')
+    allocate(ft(-nbmax:nbmax, 0:ny))
+    ft = 0
+    !$acc enter data copyin(ft)
+  end subroutine implicit_init
   !
-  ! solve (I - c*A) x = f in place for rows ja..jz of every (x,z) column;
-  ! A(m,j) couples row j to row j+m (entries outside ja..jz are ignored)
-  subroutine helmholtz_y(f, a, la, lb, ja, jz, c, wk)
+  ! factorisation of I - c*A (rows ja..jz; A(m,j) couples row j to row j+m) on the host, copied to the GPU
+  subroutine factor(a, la, lb, ja, jz, c)
+    integer,  intent(in) :: la, lb, ja, jz
+    real(rp), intent(in) :: a(-nbmax:nbmax, la:lb), c
+    real(rp) :: r(-nbmax:nbmax), fac
+    integer  :: j, m, n, q
+    ft = 0
+    do j = ja, jz
+      do m = -nbmax, nbmax
+        r(m) = 0._rp
+        if (j+m >= ja .and. j+m <= jz) r(m) = -c*a(m,j)
+      end do
+      r(0) = r(0) + 1._rp
+      do m = -nbmax, -1
+        q = j+m
+        fac = 0._rp
+        if (q >= ja) then
+          fac = r(m)
+          do n = 1, nbmax
+            if (m+n <= nbmax) r(m+n) = r(m+n) - fac*ft(n,q)
+          end do
+        end if
+        ft(m,j) = fac
+      end do
+      ft(0,j) = 1._rp/r(0)
+      do n = 1, nbmax
+        ft(n,j) = r(n)*ft(0,j)
+      end do
+    end do
+    !$acc update device(ft)
+  end subroutine factor
+  !
+  ! solve (I - c*A) x = f in place for rows ja..jz of every (x,z) column (scalars)
+  subroutine helmholtz_y(f, a, la, lb, ja, jz, c)
     integer,  intent(in) :: la, lb, ja, jz
     real(rp), intent(inout) :: f(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), intent(in) :: a(-nbmax:nbmax, la:lb), c
-    real(rp), intent(inout) :: wk(nxl, nbmax, ny, nzl)
-    real(rp) :: r(-nbmax:nbmax), b, fac, d, s
-    integer  :: i, j, k, m, n, q, nxl_, nzl_
+    real(rp) :: x, x1, x2, x3, x4
+    integer  :: i, j, k, nxl_, nzl_
     nxl_ = nxl; nzl_ = nzl
-    !$acc parallel loop gang vector collapse(2) default(present) private(r)
+    call factor(a, la, lb, ja, jz, c)
+    !$acc parallel loop gang vector collapse(2) default(present) private(x, x1, x2, x3, x4)
     do k = 1, nzl_
       do i = 1, nxl_
+        x1 = 0; x2 = 0; x3 = 0; x4 = 0
         !$acc loop seq
         do j = ja, jz
-          !$acc loop seq
-          do m = -nbmax, nbmax
-            if (j+m >= ja .and. j+m <= jz) then
-              r(m) = -c*a(m,j)
-            else
-              r(m) = 0._rp
-            end if
-          end do
-          r(0) = r(0) + 1._rp
-          b = f(i,j,k)
-          !$acc loop seq
-          do m = -nbmax, -1
-            q = j+m
-            if (q >= ja) then
-              fac = r(m)
-              if (fac /= 0._rp) then
-                !$acc loop seq
-                do n = 1, nbmax
-                  if (m+n <= nbmax) r(m+n) = r(m+n) - fac*wk(i,n,q,k)
-                end do
-                b = b - fac*f(i,q,k)
-              end if
-            end if
-          end do
-          d = 1._rp/r(0)
-          !$acc loop seq
-          do n = 1, nbmax
-            wk(i,n,j,k) = r(n)*d
-          end do
-          f(i,j,k) = b*d
+          x = (f(i,j,k) - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+          f(i,j,k) = x
+          x4 = x3; x3 = x2; x2 = x1; x1 = x
         end do
+        x1 = 0; x2 = 0; x3 = 0; x4 = 0
         !$acc loop seq
-        do j = jz-1, ja, -1
-          s = f(i,j,k)
-          !$acc loop seq
-          do n = 1, nbmax
-            if (j+n <= jz) s = s - wk(i,n,j,k)*f(i,j+n,k)
-          end do
-          f(i,j,k) = s
+        do j = jz, ja, -1
+          x = f(i,j,k) - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+          f(i,j,k) = x
+          x4 = x3; x3 = x2; x2 = x1; x1 = x
         end do
       end do
     end do
   end subroutine helmholtz_y
   !
-  ! as helmholtz_y for two fields with the same operator (u and w): one factorisation, two right-hand sides
-  subroutine helmholtz_y2(f, g, a, la, lb, ja, jz, c, wk)
+  ! out of place: (I - c*A) xo = fi for rows ja..jz (v: right-hand side in rv, solution into v)
+  subroutine helmholtz_oop(fi, xo, a, la, lb, ja, jz, c)
     integer,  intent(in) :: la, lb, ja, jz
-    real(rp), intent(inout) :: f(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), g(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), intent(in)    :: fi(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), intent(inout) :: xo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), intent(in) :: a(-nbmax:nbmax, la:lb), c
-    real(rp), intent(inout) :: wk(nxl, nbmax, ny, nzl)
-    real(rp) :: r(-nbmax:nbmax), bf, bg, fac, d, sf, sg
-    integer  :: i, j, k, m, n, q, nxl_, nzl_
+    real(rp) :: x, x1, x2, x3, x4
+    integer  :: i, j, k, nxl_, nzl_
     nxl_ = nxl; nzl_ = nzl
-    !$acc parallel loop gang vector collapse(2) default(present) private(r)
+    call factor(a, la, lb, ja, jz, c)
+    !$acc parallel loop gang vector collapse(2) default(present) private(x, x1, x2, x3, x4)
     do k = 1, nzl_
       do i = 1, nxl_
+        x1 = 0; x2 = 0; x3 = 0; x4 = 0
         !$acc loop seq
         do j = ja, jz
-          !$acc loop seq
-          do m = -nbmax, nbmax
-            if (j+m >= ja .and. j+m <= jz) then
-              r(m) = -c*a(m,j)
-            else
-              r(m) = 0._rp
-            end if
-          end do
-          r(0) = r(0) + 1._rp
-          bf = f(i,j,k); bg = g(i,j,k)
-          !$acc loop seq
-          do m = -nbmax, -1
-            q = j+m
-            if (q >= ja) then
-              fac = r(m)
-              if (fac /= 0._rp) then
-                !$acc loop seq
-                do n = 1, nbmax
-                  if (m+n <= nbmax) r(m+n) = r(m+n) - fac*wk(i,n,q,k)
-                end do
-                bf = bf - fac*f(i,q,k)
-                bg = bg - fac*g(i,q,k)
-              end if
-            end if
-          end do
-          d = 1._rp/r(0)
-          !$acc loop seq
-          do n = 1, nbmax
-            wk(i,n,j,k) = r(n)*d
-          end do
-          f(i,j,k) = bf*d
-          g(i,j,k) = bg*d
+          x = (fi(i,j,k) - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+          xo(i,j,k) = x
+          x4 = x3; x3 = x2; x2 = x1; x1 = x
         end do
+        x1 = 0; x2 = 0; x3 = 0; x4 = 0
         !$acc loop seq
-        do j = jz-1, ja, -1
-          sf = f(i,j,k); sg = g(i,j,k)
-          !$acc loop seq
-          do n = 1, nbmax
-            if (j+n <= jz) then
-              sf = sf - wk(i,n,j,k)*f(i,j+n,k)
-              sg = sg - wk(i,n,j,k)*g(i,j+n,k)
-            end if
-          end do
-          f(i,j,k) = sf; g(i,j,k) = sg
+        do j = jz, ja, -1
+          x = xo(i,j,k) - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+          xo(i,j,k) = x
+          x4 = x3; x3 = x2; x2 = x1; x1 = x
         end do
       end do
     end do
-  end subroutine helmholtz_y2
+  end subroutine helmholtz_oop
+  !
+  ! as helmholtz_oop for two fields with the same operator (u and w: right-hand sides in ru, rw)
+  subroutine helmholtz_oop2(fi, gi, xo, yo, a, la, lb, ja, jz, c)
+    integer,  intent(in) :: la, lb, ja, jz
+    real(rp), intent(in),    dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: fi, gi
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: xo, yo
+    real(rp), intent(in) :: a(-nbmax:nbmax, la:lb), c
+    real(rp) :: x, x1, x2, x3, x4, y, y1, y2, y3, y4
+    integer  :: i, j, k, nxl_, nzl_
+    nxl_ = nxl; nzl_ = nzl
+    call factor(a, la, lb, ja, jz, c)
+    !$acc parallel loop gang vector collapse(2) default(present) &
+    !$acc private(x, x1, x2, x3, x4, y, y1, y2, y3, y4)
+    do k = 1, nzl_
+      do i = 1, nxl_
+        x1 = 0; x2 = 0; x3 = 0; x4 = 0; y1 = 0; y2 = 0; y3 = 0; y4 = 0
+        !$acc loop seq
+        do j = ja, jz
+          x = (fi(i,j,k) - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+          y = (gi(i,j,k) - ft(-1,j)*y1 - ft(-2,j)*y2 - ft(-3,j)*y3 - ft(-4,j)*y4)*ft(0,j)
+          xo(i,j,k) = x; yo(i,j,k) = y
+          x4 = x3; x3 = x2; x2 = x1; x1 = x
+          y4 = y3; y3 = y2; y2 = y1; y1 = y
+        end do
+        x1 = 0; x2 = 0; x3 = 0; x4 = 0; y1 = 0; y2 = 0; y3 = 0; y4 = 0
+        !$acc loop seq
+        do j = jz, ja, -1
+          x = xo(i,j,k) - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+          y = yo(i,j,k) - ft(1,j)*y1 - ft(2,j)*y2 - ft(3,j)*y3 - ft(4,j)*y4
+          xo(i,j,k) = x; yo(i,j,k) = y
+          x4 = x3; x3 = x2; x2 = x1; x1 = x
+          y4 = y3; y3 = y2; y2 = y1; y1 = y
+        end do
+      end do
+    end do
+  end subroutine helmholtz_oop2
 end module mod_implicit

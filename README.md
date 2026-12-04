@@ -16,7 +16,7 @@ The input file (`input.nml`) and the main output (`data/log.dat`, `data/stats.da
 | Viscous terms | 4th-order D₄G₄ Laplacian: 7-point in x and z; banded tables in y with one-sided (Fornberg) wall closures |
 | Wall closures | 4-point one-sided stencils, with wall Dirichlet data where known. Composite y-operators are formed by exact multiplication of the elementary tables. |
 | Pressure | Fractional-step projection. Poisson operator = Div·Grad exactly: half-complex FFTs in x and z (modified wavenumbers), then for every (k_x, k_z) a real banded system in y (half-bandwidth ≤ 4) solved directly |
-| Time | Low-storage 3-stage RK3 (Wray), adaptive Δt. Convection and x/z diffusion explicit. Wall-normal diffusion implicit (Crank–Nicolson per substage, `implicit_y = .true.`, default) or explicit (`.false.`). |
+| Time | Low-storage RK3 with 3 (Wray) or 4 stages (`rk_stages`), adaptive Δt. Convection and x/z diffusion explicit. Wall-normal diffusion explicit (`visc_theta = 0`) or θ-method per substage (`visc_theta = 0.5`: Crank–Nicolson; 1: backward Euler) with an incremental pressure correction. The implicit y-matrix is the same for every (x, z) column: it is factorised once per substage into a small table. |
 | Implicit y-diffusion | (I − α_kΔtν/2 L_y) u* = RHS per substage: one banded solve per (x,z) column (half-bandwidth ≤ 4, same 4th-order L_y as the explicit operator). Combined with an incremental pressure-correction projection (old ∇p in the predictor, p ← p + φ), which keeps the splitting error 2nd order in time. With a non-incremental projection it is 1st order, which visibly corrupts the TS-wave growth rate. |
 | Forcing | Constant flow rate (`cfr`), constant pressure gradient (`cpg`) or none |
 | Scalars | Up to 16, at the cell centres: ∂s/∂t + ∇·(us) = ∇²s/(Re Pr) + Q_c + Q_u u/U_b. Same 4th-order divergence form (the staggered face velocities are the fluxing velocities at ±½, ±3/2), which conserves the scalar variance discretely in the interior. Dirichlet or Neumann walls (`sbc_bot`, `sbc_top`), wall-normal diffusion explicit or θ-method per scalar (`scal_theta`). |
@@ -143,7 +143,7 @@ evaluates HiCHAN's Fourier series at the staggered points of stag4dns (exactly i
 
 Each section is timed with `MPI_Wtime`, preceded by `!$acc wait` so GPU timings are valid. At the end the program prints the min/avg/max over ranks, the time per step, and the percentage of the full time step. Sections:
 
-- `step`, `dt`, `rhs`, `scalar`, `rk_update`, `implicit_y`, `projection`
+- `step`, `dt`, `rhs`, `scalar`, `rk_update`, `implicit_y`, `projection` (with `visc_theta > 0` the RK update is done in the `rhs` kernels and `rk_update` does not appear)
 - inside projection: `proj:divergence`, `poisson:transpose`, `poisson:fft_x`, `poisson:fft_z`, `poisson:band_solve`, `proj:correct`
 - boundary conditions: `bc:halo_xz`, `bc:ghost_y`
 - `cfr_forcing`, `diagnostics`, `statistics`, `io`
@@ -222,7 +222,11 @@ The last column is with contiguous z-FFTs, one shared factorisation for u and w 
 - Memory: about 23 full 3D real64 arrays plus cuFFT work space, about 185–200 B per grid point (2048 × 321 × 1536: about 47 GB per GPU on 4 GPUs).
 - `rk_stages = 4` with `cfl = 2.2` (the same fraction of its stability limit √8 as `cfl = 1.35` of √3): 4/3 of the work per step, about 1.7 × larger Δt; same accuracy on the TS wave.
 - Measured with the slab Poisson solver: 0.63 s per step, 150 s per time unit (all-to-alls 16 % of a step, own GPU kernels about two thirds).
-- Next candidates: the momentum RHS, RK update and implicit kernels (2.5–4 × above what their memory traffic needs), single-precision all-to-alls for the pressure increment.
+- Profile of that version (Nsight Compute, words = 8-byte DRAM accesses per grid point and stage): momentum RHS 42, RK update (`cn_rhs`) 31, implicit y-solves 27.5 words, i.e. 2.5–4 × the minimum. Since then:
+  - the implicit y-solves factorise the matrix once per substage (it does not depend on x and z) instead of once per column, and keep the last four values in registers: about 12 instead of 27.5 words;
+  - the momentum RHS computes N and directly writes the right-hand side of the y-solves (RK update, explicit part of the θ-method, old pressure gradient), so N and the separate update kernels no longer go through memory; each thread steps through z, so that the stencil planes k−3..k+3 stay in the caches (also in the scalar RHS). Expected: about 20 instead of 73 words.
+  Expected together about 0.2 s less per step (to be measured).
+- Next candidates: single-precision all-to-alls for the pressure increment, constant-flow-rate correction folded into the projection kernels, stored Poisson factors.
 - Profiling: `examples/arrhenius_profile.sh`, submitted from a run directory, runs the case for a few steps under Nsight Systems (kernel times of rank 0) and Nsight Compute (DRAM traffic, bandwidth, registers, occupancy, cache hit rates and coalescing of the main kernels) and writes `profile_<jobid>/profile_summary.txt`. The run directory is not changed (no restart or statistics output; `tools/nml_set.py` makes the modified input file).
 
 ## Limitations and possible extensions
