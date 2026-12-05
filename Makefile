@@ -125,7 +125,7 @@ $(BUILDDIR)/%.o: tests/%.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
 # module dependencies
 $(BUILDDIR)/mod_param.o:    $(BUILDDIR)/mod_types.o
 $(BUILDDIR)/mod_timer.o:    $(BUILDDIR)/mod_types.o
-$(BUILDDIR)/mod_decomp.o:   $(BUILDDIR)/mod_types.o $(BUILDDIR)/mod_param.o
+$(BUILDDIR)/mod_decomp.o:   $(BUILDDIR)/mod_types.o $(BUILDDIR)/mod_param.o $(BUILDDIR)/mod_timer.o
 $(BUILDDIR)/mod_grid.o:     $(BUILDDIR)/mod_param.o $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_fft.o:      $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_poisson.o:  $(BUILDDIR)/mod_fft.o $(BUILDDIR)/mod_grid.o $(BUILDDIR)/mod_timer.o

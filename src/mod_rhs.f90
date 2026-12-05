@@ -21,16 +21,17 @@
 ! theta-method and old pressure gradient of the incremental projection):
 !   ru <- u + gdt*N + zdt*ruo + cexp*Ly u + ctot*b - pfac*grad(p),  ruo <- N
 ! so N never goes through memory (2 fields less per component).
-! Loop order (&parallel zmarch): .true. (default) each thread steps through
-! z (parallel over x and y, sequential in z), so that the planes k-3..k+3 of
-! the stencil stay in the caches; .false. one thread per grid point (fewer
-! registers, higher occupancy).  The loop bodies are in mom_[uvw].inc.
+! Loop order (&parallel): zmarch = .false. (default) one thread per grid
+! point; zmarch = .true. each thread steps through z (parallel over x and y,
+! sequential in z: the planes k-3..k+3 of the stencil stay in the caches, but
+! 200-240 registers per thread); kchunk = n > 1: each thread steps through n
+! consecutive z points.  The loop bodies are in mom_[uvw].inc.
 !-----------------------------------------------------------------------
 module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch
+  use mod_param, only: zmarch, kchunk
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
@@ -39,7 +40,7 @@ contains
   subroutine update_bcs(u, v, w, uwb, uwt)
     real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
     real(rp), intent(in) :: uwb, uwt
-    call tic('bc:halo_xz');  call halo_xz(u); call halo_xz(v); call halo_xz(w); call toc('bc:halo_xz')
+    call tic('bc:halo_xz');  call halo_xz3(u, v, w);                       call toc('bc:halo_xz')
     call tic('bc:ghost_y');  call bc_ghost_y(u, v, w, uwb, uwt);               call toc('bc:ghost_y')
   end subroutine update_bcs
   !
@@ -114,12 +115,27 @@ contains
     real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, vb, lap, rn, gp, pgx, pgz
     real(rp) :: fm3, fm1, fp1, fp3
     logical  :: fused
+    integer  :: kb, kc, nkb
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    kc = max(kchunk, 1); nkb = (nzl_ + kc - 1)/kc
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
     pgx = pfac/dx; pgz = pfac/dz; fused = (mode == 1)
     !
     !=========================== u-equation (x-face i, y-centre j, z-centre k)
-    if (zmarch) then
+    if (kchunk > 1) then
+      ! each thread steps through kchunk consecutive z points
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do kb = 1, nkb
+        do j = 1, ny_
+          do i = 1, nxl_
+            !$acc loop seq
+            do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "mom_u.inc"
+            end do
+          end do
+        end do
+      end do
+    else if (zmarch) then
       !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
       do j = 1, ny_
         do i = 1, nxl_
@@ -141,7 +157,20 @@ contains
     end if
     !
     !=========================== v-equation (x-centre i, y-face j, z-centre k)
-    if (zmarch) then
+    if (kchunk > 1) then
+      ! each thread steps through kchunk consecutive z points
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do kb = 1, nkb
+        do j = 1, ny_-1
+          do i = 1, nxl_
+            !$acc loop seq
+            do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "mom_v.inc"
+            end do
+          end do
+        end do
+      end do
+    else if (zmarch) then
       !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
       do j = 1, ny_-1
         do i = 1, nxl_
@@ -163,7 +192,20 @@ contains
     end if
     !
     !=========================== w-equation (x-centre i, y-centre j, z-face k)
-    if (zmarch) then
+    if (kchunk > 1) then
+      ! each thread steps through kchunk consecutive z points
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      do kb = 1, nkb
+        do j = 1, ny_
+          do i = 1, nxl_
+            !$acc loop seq
+            do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "mom_w.inc"
+            end do
+          end do
+        end do
+      end do
+    else if (zmarch) then
       !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
       do j = 1, ny_
         do i = 1, nxl_

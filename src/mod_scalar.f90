@@ -19,7 +19,7 @@ module mod_scalar
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch
+  use mod_param, only: zmarch, kchunk
   implicit none
   private
   public :: update_bcs_s, scalar_rhs, theta_rhs_s
@@ -64,10 +64,25 @@ contains
     real(rp), intent(in) :: dx, dz, kappa, qc, qu, vb, vt, yvis
     integer  :: i, j, k, m, nxl_, nzl_, ny_
     real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, lap, uc
+    integer  :: kb, kc, nkb
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    kc = max(kchunk, 1); nkb = (nzl_ + kc - 1)/kc
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
     ! loop order: zmarch (see mod_rhs); the loop body is in scal_rhs.inc
-    if (zmarch) then
+    if (kchunk > 1) then
+      ! each thread steps through kchunk consecutive z points
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc)
+      do kb = 1, nkb
+        do j = 1, ny_
+          do i = 1, nxl_
+            !$acc loop seq
+            do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "scal_rhs.inc"
+            end do
+          end do
+        end do
+      end do
+    else if (zmarch) then
       !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,lap,uc)
       do j = 1, ny_
         do i = 1, nxl_

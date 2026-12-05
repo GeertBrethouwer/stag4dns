@@ -17,7 +17,7 @@ program stag4dns
   use mod_types
   use mod_param, ny_pts => ny
   use mod_decomp, only: decomp_init, decomp_finalize, myid, nxl, nzl, ioff, koff, jlo, jhi, ny, &
-                        halo_xz, abort_run, p1d => p1, p2d => p2, nproc, comm_cart
+                        halo_xz, halo_xz2, abort_run, p1d => p1, p2d => p2, nproc, comm_cart
   use mod_grid
   use mod_poisson
   use mod_rhs
@@ -379,8 +379,7 @@ contains
         end do
       end do
     end do
-    call halo_xz(ru)
-    call halo_xz(p)
+    call halo_xz2(ru, p)
     call correct_vel(u, v, w, ru, gpt, dx, dz, fac)
     call toc('proj:correct')
   end subroutine project_incremental

@@ -17,7 +17,7 @@
 !   * transpose_lib: 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'; HiCHAN's
 !     'cudecomp'/'diezdecomp' mean 'auto' here
 !   * extensions: uwall_bot, uwall_top (&physics, Couette flow);
-!     sinit(n) = 'mode' with smode_file (&scalars); zmarch (&parallel, loop order of the rhs kernels)
+!     sinit(n) = 'mode' with smode_file (&scalars); zmarch, kchunk (&parallel, loop order of the rhs kernels)
 !-----------------------------------------------------------------------
 module mod_param
   use mpi
@@ -98,8 +98,10 @@ module mod_param
   character(len=8)  :: transpose_prec = 'double'
   integer :: cudecomp_t_backend = 0
   ! stag4dns extension: loop order of the momentum and scalar right-hand-side kernels on the GPU:
-  ! .true. = each thread steps through z (parallel over x and y), .false. = one thread per point
-  logical :: zmarch = .true.
+  ! .true. = each thread steps through z (parallel over x and y), .false. = one thread per point;
+  ! kchunk > 1: each thread steps through kchunk consecutive z points (overrides zmarch)
+  logical :: zmarch = .false.
+  integer :: kchunk = 0
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
   !
   ! derived quantities
@@ -138,7 +140,7 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d, zmarch
+                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -225,7 +227,11 @@ contains
     end do
     if (is_buoyant) write(*,fr) 'gravity direction (unit vector)', gvec
     write(*,f1) 'output directory', trim(data_dir)
-    if (.not. zmarch) write(*,'(a)') '  rhs kernels: one thread per grid point (zmarch = .false.)'
+    if (kchunk > 1) then
+      write(*,'(a,i0,a)') '  rhs kernels: runs of ', kchunk, ' z points per thread (kchunk)'
+    else if (zmarch) then
+      write(*,'(a)') '  rhs kernels: each thread steps through z (zmarch = .true.)'
+    end if
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

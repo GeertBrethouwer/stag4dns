@@ -27,6 +27,7 @@ module mod_decomp
   use, intrinsic :: iso_c_binding
   use mod_types
   use mod_param, only: transpose_lib
+  use mod_timer, only: tic, toc
 #ifdef _OPENACC
   use openacc
 #endif
@@ -34,7 +35,7 @@ module mod_decomp
   private
   public :: myid, nproc, comm_cart, comm_x, comm_z, p1, p2, coord, &
             nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi, &
-            decomp_init, decomp_finalize, halo_xz, &
+            decomp_init, decomp_finalize, halo_xz, halo_xz2, halo_xz3, &
             transpose_y_to_x, transpose_x_to_y, transpose_y_to_z, transpose_z_to_y, &
             slab, nxs, xoffs, transpose_y_to_s, transpose_s_to_y, abort_run
   integer :: myid, nproc, comm_cart, comm_x, comm_z
@@ -81,6 +82,14 @@ module mod_decomp
       type(c_ptr), value :: sb, rb, comm
       integer(c_long_long), value :: n
       integer(c_int), value :: dest, src
+      integer(c_intptr_t), value :: stream
+    end function
+    integer(c_int) function s4_nccl_sendrecv2(sa, sb, n, dp, dm, ra, rb, comm, stream) &
+        bind(C, name='s4_nccl_sendrecv2')
+      import :: c_int, c_ptr, c_long_long, c_intptr_t
+      type(c_ptr), value :: sa, sb, ra, rb, comm
+      integer(c_long_long), value :: n
+      integer(c_int), value :: dp, dm
       integer(c_intptr_t), value :: stream
     end function
     subroutine s4_nccl_errstr(code, buf, len) bind(C, name='s4_nccl_errstr')
@@ -141,7 +150,8 @@ contains
     end if
     jlo = 1-ngy; jhi = ny+ngy
     nyt = jhi-jlo+1
-    nh  = ng*nyt*max(nzl, nxl+2*ng)
+    ! x: ng*nyt*nzl per direction; z: both directions of up to 3 fields in one exchange (halo_xz3)
+    nh  = ng*nyt*max(nzl, 6*(nxl+2*ng))
     allocate(hbuf_s(nh), hbuf_r(nh), tbuf_s(nxl*ny*nzl), tbuf_r(nxl*ny*nzl))
     hbuf_s = 0; hbuf_r = 0; tbuf_s = 0; tbuf_r = 0
     !$acc enter data copyin(hbuf_s, hbuf_r, tbuf_s, tbuf_r)
@@ -296,6 +306,30 @@ contains
     !$acc end host_data
   end subroutine sendrecv_dev
   !
+  ! sb(1:m) -> dp, sb(m+1:2m) -> dm; rb(1:m) <- dm, rb(m+1:2m) <- dp
+  subroutine sendrecv2_dev(sb, rb, nb, m, dp, dm)
+    integer,  intent(in) :: nb, m, dp, dm
+    real(rp), intent(inout), target :: sb(nb), rb(nb)
+    integer :: ierr, req(4)
+#ifdef _NCCL
+    if (use_nccl) then
+      !$acc host_data use_device(sb, rb)
+      ierr = s4_nccl_sendrecv2(c_loc(sb(1)), c_loc(sb(m+1)), int(m, c_long_long), dp, dm, &
+                               c_loc(rb(1)), c_loc(rb(m+1)), nc_cart, nstream)
+      !$acc end host_data
+      call nccl_check(ierr, 'NCCL send/receive (halo exchange)')
+      return
+    end if
+#endif
+    !$acc host_data use_device(sb, rb)
+    call MPI_Irecv(rb(1),   m, MPI_DOUBLE_PRECISION, dm, 31, comm_cart, req(1), ierr)
+    call MPI_Irecv(rb(m+1), m, MPI_DOUBLE_PRECISION, dp, 32, comm_cart, req(2), ierr)
+    call MPI_Isend(sb(1),   m, MPI_DOUBLE_PRECISION, dp, 31, comm_cart, req(3), ierr)
+    call MPI_Isend(sb(m+1), m, MPI_DOUBLE_PRECISION, dm, 32, comm_cart, req(4), ierr)
+    call MPI_Waitall(4, req, MPI_STATUSES_IGNORE, ierr)
+    !$acc end host_data
+  end subroutine sendrecv2_dev
+  !
   subroutine alltoall_dev(sb, rb, blk, ntot, comm)
     integer,  intent(in) :: blk, ntot, comm
     real(rp), intent(inout), target :: sb(ntot), rb(ntot)
@@ -321,11 +355,41 @@ contains
   !---------------------------------------------------------------------
   ! halo exchange in x and z (periodic) of a field with full y range
   !---------------------------------------------------------------------
+  ! halo_xz2/halo_xz3: two/three fields with one z exchange (both directions and all fields in one
+  ! NCCL group: one synchronisation instead of two per field)
   subroutine halo_xz(a)
     real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     call halo_x(a)
-    call halo_z(a)
+    if (p2 == 1) then
+      call halo_z_local(a)
+    else
+      call hz_pack(a, 0, 1); call hz_exchange(1); call hz_unpack(a, 0, 1)
+    end if
   end subroutine halo_xz
+  !
+  subroutine halo_xz2(a, b)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, b
+    call halo_x(a); call halo_x(b)
+    if (p2 == 1) then
+      call halo_z_local(a); call halo_z_local(b)
+    else
+      call hz_pack(a, 0, 2); call hz_pack(b, 1, 2)
+      call hz_exchange(2)
+      call hz_unpack(a, 0, 2); call hz_unpack(b, 1, 2)
+    end if
+  end subroutine halo_xz2
+  !
+  subroutine halo_xz3(a, b, c)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, b, c
+    call halo_x(a); call halo_x(b); call halo_x(c)
+    if (p2 == 1) then
+      call halo_z_local(a); call halo_z_local(b); call halo_z_local(c)
+    else
+      call hz_pack(a, 0, 3); call hz_pack(b, 1, 3); call hz_pack(c, 2, 3)
+      call hz_exchange(3)
+      call hz_unpack(a, 0, 3); call hz_unpack(b, 1, 3); call hz_unpack(c, 2, 3)
+    end if
+  end subroutine halo_xz3
   !
   subroutine halo_x(a)
     real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
@@ -383,60 +447,69 @@ contains
     end do
   end subroutine halo_x
   !
-  subroutine halo_z(a)
-    ! exchanges full x range including x-halos (fills the corners)
+  ! z halos (full x range including the x halos: fills the corners). hbuf_s: [to +z: nf blocks][to -z: nf
+  ! blocks], hbuf_r: [from -z][from +z], one block of n = ng*nyt*nxt per field (f = 0..nf-1)
+  subroutine halo_z_local(a)
     real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    integer :: i, j, k, n, nyt, nxt, ierr, nzl_, ny0
+    integer :: i, j, k, nzl_
+    nzl_ = nzl
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, ng
+      do j = jlo, jhi
+        do i = 1-ng, nxl+ng
+          a(i, j, k-ng)   = a(i, j, nzl_-ng+k)
+          a(i, j, nzl_+k) = a(i, j, k)
+        end do
+      end do
+    end do
+  end subroutine halo_z_local
+  !
+  subroutine hz_pack(a, f, nf)
+    real(rp), intent(in) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    integer, intent(in) :: f, nf
+    integer :: i, j, k, n, nyt, nxt, nzl_, ny0, l, op, om
     nzl_ = nzl; ny0 = jlo
-    nyt = jhi-jlo+1; nxt = nxl+2*ng
-    if (p2 == 1) then
-      !$acc parallel loop collapse(3) default(present)
-      do k = 1, ng
-        do j = jlo, jhi
-          do i = 1-ng, nxl+ng
-            a(i, j, k-ng)   = a(i, j, nzl_-ng+k)
-            a(i, j, nzl_+k) = a(i, j, k)
-          end do
-        end do
-      end do
-      return
-    end if
-    n = ng*nyt*nxt
-    !$acc parallel loop collapse(3) default(present)
+    nyt = jhi-jlo+1; nxt = nxl+2*ng; n = ng*nyt*nxt
+    op = f*n; om = (nf+f)*n
+    !$acc parallel loop collapse(3) default(present) private(l)
     do k = 1, ng
       do j = jlo, jhi
         do i = 1-ng, nxl+ng
-          hbuf_s((i+ng) + nxt*((j-ny0) + nyt*(k-1))) = a(i, j, nzl_-ng+k)
+          l = (i+ng) + nxt*((j-ny0) + nyt*(k-1))
+          hbuf_s(op + l) = a(i, j, nzl_-ng+k)     ! last ng interior planes -> +z
+          hbuf_s(om + l) = a(i, j, k)             ! first ng interior planes -> -z
         end do
       end do
     end do
-    call sendrecv_dev(hbuf_s, hbuf_r, n, nbr_zp, nbr_zm, 21)
-    !$acc parallel loop collapse(3) default(present)
+  end subroutine hz_pack
+  !
+  subroutine hz_unpack(a, f, nf)
+    real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    integer, intent(in) :: f, nf
+    integer :: i, j, k, n, nyt, nxt, nzl_, ny0, l, om, op
+    nzl_ = nzl; ny0 = jlo
+    nyt = jhi-jlo+1; nxt = nxl+2*ng; n = ng*nyt*nxt
+    om = f*n; op = (nf+f)*n
+    !$acc parallel loop collapse(3) default(present) private(l)
     do k = 1, ng
       do j = jlo, jhi
         do i = 1-ng, nxl+ng
-          a(i, j, k-ng) = hbuf_r((i+ng) + nxt*((j-ny0) + nyt*(k-1)))
+          l = (i+ng) + nxt*((j-ny0) + nyt*(k-1))
+          a(i, j, k-ng)   = hbuf_r(om + l)        ! from -z (its last interior planes)
+          a(i, j, nzl_+k) = hbuf_r(op + l)        ! from +z (its first interior planes)
         end do
       end do
     end do
-    !$acc parallel loop collapse(3) default(present)
-    do k = 1, ng
-      do j = jlo, jhi
-        do i = 1-ng, nxl+ng
-          hbuf_s((i+ng) + nxt*((j-ny0) + nyt*(k-1))) = a(i, j, k)
-        end do
-      end do
-    end do
-    call sendrecv_dev(hbuf_s, hbuf_r, n, nbr_zm, nbr_zp, 22)
-    !$acc parallel loop collapse(3) default(present)
-    do k = 1, ng
-      do j = jlo, jhi
-        do i = 1-ng, nxl+ng
-          a(i, j, nzl_+k) = hbuf_r((i+ng) + nxt*((j-ny0) + nyt*(k-1)))
-        end do
-      end do
-    end do
-  end subroutine halo_z
+  end subroutine hz_unpack
+  !
+  subroutine hz_exchange(nf)
+    integer, intent(in) :: nf
+    integer :: m
+    m = nf*ng*(jhi-jlo+1)*(nxl+2*ng)
+    call tic('halo:z_comm')
+    call sendrecv2_dev(hbuf_s, hbuf_r, size(hbuf_s), m, nbr_zp, nbr_zm)
+    call toc('halo:z_comm')
+  end subroutine hz_exchange
   !
   !---------------------------------------------------------------------
   ! transposes y-pencil <-> x-pencil (inside comm_x, size p1)

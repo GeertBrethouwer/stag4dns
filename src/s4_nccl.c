@@ -76,6 +76,21 @@ int s4_nccl_sendrecv(const double *s, long long n, int dest, double *r, int src,
   return e;
 }
 
+/* both directions at once (halo exchange): sa (n) -> dp, sb (n) -> dm; ra (n) <- dm, rb (n) <- dp.
+ * Messages to the same peer are matched in the order they are posted (also when dp == dm). */
+int s4_nccl_sendrecv2(const double *sa, const double *sb, long long n, int dp, int dm, double *ra, double *rb,
+                      void *comm, void *stream) {
+  int e = ncclGroupStart();
+  if (!e) e = ncclSend(sa, (size_t)n, s4_ncclFloat64, dp, (ncclComm_t)comm, (cudaStream_t)stream);
+  if (!e) e = ncclSend(sb, (size_t)n, s4_ncclFloat64, dm, (ncclComm_t)comm, (cudaStream_t)stream);
+  if (!e) e = ncclRecv(ra, (size_t)n, s4_ncclFloat64, dm, (ncclComm_t)comm, (cudaStream_t)stream);
+  if (!e) e = ncclRecv(rb, (size_t)n, s4_ncclFloat64, dp, (ncclComm_t)comm, (cudaStream_t)stream);
+  int e2 = ncclGroupEnd();
+  if (!e) e = e2;
+  if (!e) e = cudaStreamSynchronize((cudaStream_t)stream) ? -1 : 0;
+  return e;
+}
+
 /* error text (-1: CUDA error in cudaStreamSynchronize) */
 void s4_nccl_errstr(int code, char *buf, int len) {
   const char *m = code == -1 ? "CUDA error (cudaStreamSynchronize)" : ncclGetErrorString(code);

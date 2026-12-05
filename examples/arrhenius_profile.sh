@@ -15,12 +15,13 @@
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 30: about two RK stages of the kernels below)
 #   NCU_SET     Nsight Compute section set (default full)
 #   KERNELS     regular expression of the kernels for Nsight Compute
-#   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0 128 96 80";
+#   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "128 0";
 #               0 = no limit; "" = no comparison)
-#   ZMARCH      loop orders to compare (&parallel zmarch, default ".true. .false.")
+#   LOOPS       loop orders to compare: &parallel items (default
+#               "zmarch=.false. zmarch=.true. kchunk=4 kchunk=8 kchunk=16")
 #   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 3: u, v, w)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
-# of the default build (no register limit) with the zmarch of input.nml.
+# of the default build (register limit of configs/arrhenius.mk) with the loop order of input.nml.
 #
 #SBATCH -J s4prof
 ##SBATCH -A naiss20XX-X-XX-gpu     # your project (or sbatch -A ...)
@@ -37,8 +38,8 @@ S4=${S4:-$HOME/stag4dns}
 NSTEP_NSYS=${NSTEP_NSYS:-20}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
-MAXREGS=${MAXREGS-0 128 96 80}
-ZMARCH=${ZMARCH-.true. .false.}
+MAXREGS=${MAXREGS-128 0}
+LOOPS=${LOOPS-zmarch=.false. zmarch=.true. kchunk=4 kchunk=8 kchunk=16}
 VAR_KERNELS=${VAR_KERNELS:-mom_core}
 VAR_COUNT=${VAR_COUNT:-3}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
@@ -57,20 +58,21 @@ SUM=$OUT/profile_summary.txt
 exec > >(tee -a $OUT/job.log) 2>&1
 [ -f $RUN/input.nml ] || { echo "no input.nml in $RUN"; exit 1; }
 
-# ---- builds: one executable per register limit of the momentum kernels (RHS_MAXREG), the default (no
-#      limit) last, so that the build in $S4 is the normal one afterwards. The GPU kernel information of the
-#      compiler (-Minfo=accel) of the default build goes to minfo.txt.
+# ---- builds: one executable per register limit of the momentum kernels (RHS_MAXREG) of the comparison,
+#      the default (configs/arrhenius.mk) last, so that the build in $S4 is the normal one afterwards. The
+#      GPU kernel information of the compiler (-Minfo=accel) of the default build goes to minfo.txt.
 mkdir -p $OUT/bin
-for r in $(printf '%s\n' $MAXREGS | grep -vx 0) 0; do
+for r in $MAXREGS default; do
   # (serial make: the compiler messages of different files must not be interleaved)
   touch $S4/src/mod_rhs.f90 $S4/src/mod_implicit.f90 $S4/src/mod_poisson.f90 $S4/src/stag4dns.f90
-  if ! (cd $S4 && make -j 1 CONFIG=configs/arrhenius.mk RHS_MAXREG=$r) > $OUT/build_r$r.log 2>&1; then
-    echo "building stag4dns (RHS_MAXREG=$r) FAILED ($OUT/build_r$r.log):"; tail -30 $OUT/build_r$r.log; exit 1
+  MK="make -j 1 CONFIG=configs/arrhenius.mk"; [ $r = default ] || MK="$MK RHS_MAXREG=$r"
+  if ! (cd $S4 && $MK) > $OUT/build_r$r.log 2>&1; then
+    echo "building stag4dns ($MK) FAILED ($OUT/build_r$r.log):"; tail -30 $OUT/build_r$r.log; exit 1
   fi
   cp $S4/stag4dns $OUT/bin/stag4dns_r$r
 done
-grep -v '^mpifort\|^mpicc' $OUT/build_r0.log > $OUT/minfo.txt
-X=$OUT/bin/stag4dns_r0
+grep -v '^mpifort\|^mpicc' $OUT/build_rdefault.log > $OUT/minfo.txt
+X=$OUT/bin/stag4dns_rdefault
 
 # ---- profilers (from the NVIDIA HPC SDK module, or on the PATH)
 find_tool() {
@@ -180,21 +182,23 @@ awk '/^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|hel
 } >> $SUM
 
 # ---- 5. variants of the momentum kernels: register limit x loop order (Nsight Compute, metrics only)
-if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$ZMARCH" ]; then
+if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
   {
   echo; echo "==================== 5. momentum kernel variants (Nsight Compute, rank 0, $VAR_COUNT launches of $VAR_KERNELS) ===================="
   echo "(times under Nsight Compute, clocks locked to base: compare the variants with each other)"
   } >> $SUM
-  for r in $MAXREGS; do for z in $ZMARCH; do
-    V=$OUT/var_r${r}_z${z//./}; mkdir -p $V/data; cd $V
+  for r in $MAXREGS; do for z in $LOOPS; do
+    V=$OUT/var_r${r}_${z//[.=]/}; mkdir -p $V/data; cd $V
     mknml $V 1
-    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:zmarch=$z
-    echo "== variant RHS_MAXREG=$r zmarch=$z"
+    # both items set, so that the one of the variant is not overridden by input.nml
+    case $z in kchunk=*) zz="parallel:zmarch=.false. parallel:$z" ;; *) zz="parallel:kchunk=0 parallel:$z" ;; esac
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml $zz
+    echo "== variant RHS_MAXREG=$r $z"
     export PROF="$NCU --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT -f -o $V/rank0"
     srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $OUT/bin/stag4dns_r$r > run.log 2>&1
     echo "  exit code $?; $V/run.log"
     {
-    echo; echo "---- RHS_MAXREG=$r (0: no limit), zmarch=$z"
+    echo; echo "---- RHS_MAXREG=$r (0: no limit), $z"
     echo "compiled with: $(grep -o '\-gpu=[^ ]*' $OUT/build_r$r.log 2>/dev/null | sort -u | tr '\n' ' ')"
     if [ -f rank0.ncu-rep ]; then
       $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
