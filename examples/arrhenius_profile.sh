@@ -7,6 +7,8 @@
 # Submit from the run directory of the case to profile (its input.nml and restart are used; nothing in it is
 # changed or overwritten: the profile runs write only into profile_<jobid>/):
 #   sbatch -A <your-project> $HOME/stag4dns/examples/arrhenius_profile.sh
+# or from anywhere, with the run directory in RUN_DIR:
+#   sbatch -A <your-project> --export=ALL,RUN_DIR=/path/to/run $HOME/stag4dns/examples/arrhenius_profile.sh
 # Then send profile_<jobid>/profile_summary.txt (a few hundred lines). The full reports (.nsys-rep, .ncu-rep)
 # are in the same directory and can be opened in the Nsight GUIs.
 #
@@ -51,7 +53,7 @@ export OMP_NUM_THREADS=1 UCX_MEMTYPE_CACHE=n NCCL_DEBUG=WARN
 export OMPI_MCA_btl=^ofi OMPI_MCA_mtl=^ofi
 NCCL_TASK_ENV="NCCL_NET_PLUGIN=none NCCL_NET=Socket"
 
-RUN=$SLURM_SUBMIT_DIR
+RUN=$(cd ${RUN_DIR:-$SLURM_SUBMIT_DIR} && pwd) || { echo "run directory ${RUN_DIR:-} not found"; exit 1; }
 OUT=$RUN/profile_${SLURM_JOB_ID:-$$}
 mkdir -p $OUT/nsys/data $OUT/ncu/data
 SUM=$OUT/profile_summary.txt
