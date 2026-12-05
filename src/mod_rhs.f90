@@ -21,11 +21,11 @@
 ! theta-method and old pressure gradient of the incremental projection):
 !   ru <- u + gdt*N + zdt*ruo + cexp*Ly u + ctot*b - pfac*grad(p),  ruo <- N
 ! so N never goes through memory (2 fields less per component).
-! Loop order (&parallel): zmarch = .false. (default) one thread per grid
-! point; zmarch = .true. each thread steps through z (parallel over x and y,
-! sequential in z: the planes k-3..k+3 of the stencil stay in the caches, but
-! 200-240 registers per thread); kchunk = n > 1: each thread steps through n
-! consecutive z points.  The loop bodies are in mom_[uvw].inc.
+! Loop order (&parallel): kchunk = n > 1 (default 16): each thread steps
+! through n consecutive z points (z-neighbours reused from the caches with
+! 150-240 registers); kchunk <= 1: zmarch = .false. one thread per grid point,
+! zmarch = .true. each thread steps through all of z (200-240 registers).
+! The loop bodies are in mom_[uvw].inc.
 !-----------------------------------------------------------------------
 module mod_rhs
   use mod_types

@@ -100,8 +100,10 @@ module mod_param
   ! stag4dns extension: loop order of the momentum and scalar right-hand-side kernels on the GPU:
   ! .true. = each thread steps through z (parallel over x and y), .false. = one thread per point;
   ! kchunk > 1: each thread steps through kchunk consecutive z points (overrides zmarch)
+  ! (profile of 5 Dec 2026, momentum kernels on GH200: kchunk = 16 without register limit 44.6 ms,
+  !  zmarch = .false. with 128 registers 48.2 ms, zmarch = .true. 54.1 ms)
   logical :: zmarch = .false.
-  integer :: kchunk = 0
+  integer :: kchunk = 16
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
   !
   ! derived quantities

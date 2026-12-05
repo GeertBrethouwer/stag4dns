@@ -19,6 +19,6 @@ NCCL   := 1          # NCCL transposes/halo exchanges (transpose_lib = 'auto'/'n
 GPU_CC := cc90
 # -tp=neoverse-v2 targets the Grace CPU (host code); the GPU code is generated for sm_90
 FFLAGS := -O3 -fast -tp=neoverse-v2
-# register limit of the momentum RHS kernels (profile of 4 Dec 2026: with one thread per grid point,
-# zmarch = .false., 11 % faster than without a limit; no spills). make ... RHS_MAXREG=0: no limit
-RHS_MAXREG := 128
+# register limit of the momentum RHS kernels: none (profile of 5 Dec 2026: with the default loop order,
+# kchunk = 16, a limit of 128 registers spills; 128 helps only with kchunk = 0, zmarch = .false.)
+RHS_MAXREG := 0

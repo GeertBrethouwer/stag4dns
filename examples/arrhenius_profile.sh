@@ -17,10 +17,10 @@
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 30: about two RK stages of the kernels below)
 #   NCU_SET     Nsight Compute section set (default full)
 #   KERNELS     regular expression of the kernels for Nsight Compute
-#   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "128 0";
+#   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
-#   LOOPS       loop orders to compare: &parallel items (default
-#               "zmarch=.false. zmarch=.true. kchunk=4 kchunk=8 kchunk=16")
+#   LOOPS       loop orders to compare: &parallel items (default "kchunk=16 kchunk=32 kchunk=0";
+#               kchunk=0 means zmarch=.false.; zmarch=.true. also possible)
 #   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 3: u, v, w)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
 # of the default build (register limit of configs/arrhenius.mk) with the loop order of input.nml.
@@ -40,8 +40,8 @@ S4=${S4:-$HOME/stag4dns}
 NSTEP_NSYS=${NSTEP_NSYS:-20}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
-MAXREGS=${MAXREGS-128 0}
-LOOPS=${LOOPS-zmarch=.false. zmarch=.true. kchunk=4 kchunk=8 kchunk=16}
+MAXREGS=${MAXREGS-0}
+LOOPS=${LOOPS-kchunk=16 kchunk=32 kchunk=0}
 VAR_KERNELS=${VAR_KERNELS:-mom_core}
 VAR_COUNT=${VAR_COUNT:-3}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
@@ -124,11 +124,15 @@ if [ -n "$NSYS" ]; then
   echo "== Nsight Systems, $NSTEP_NSYS steps"
   cd $OUT/nsys
   export PROF="$NSYS profile -o $OUT/nsys/rank0 --force-overwrite true -t cuda,openacc,nvtx --sample=none --cpuctxsw=none"
-  srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $X > run.log 2>&1
+  srun --mpi=pmix env $NCCL_TASK_ENV NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT $OUT/rank0.sh $X > run.log 2>&1
   echo "  exit code $?; $OUT/nsys/run.log"
   {
   echo; echo "==================== 1. stag4dns timers ($NSTEP_NSYS steps, under Nsight Systems) ===================="
-  sed -n '/wall-clock time per time step:/,$p' run.log | grep -v '^NCCL version'
+  sed -n '/wall-clock time per time step:/,$p' run.log | grep -v '^NCCL version\|NCCL INFO'
+  echo; echo "---- GPUs of the ranks and NCCL transports between them (NCCL_DEBUG=INFO in this run)"
+  grep -E '^ rank [0-9]+ on ' run.log
+  grep -E 'NCCL INFO (NCCL version|Channel [0-9]+/[0-9]+ : )' run.log | grep -oE 'NCCL version [^ ]+|via [A-Za-z0-9/_]+' | sort | uniq -c
+  grep -E 'NCCL INFO .*(P2P|SHM|NVLS|cuMem|CUMEM|NVLink|nvlink|isolated|P2P is disabled)' run.log | grep -v 'Channel [0-9]' | sed 's/^.*NCCL INFO //' | sort -u | head -12
   echo; echo "==================== 2. GPU kernels of rank 0 (Nsight Systems, $NSTEP_NSYS steps) ===================="
   if [ -f rank0.nsys-rep ]; then
     # report names of recent nsys versions, else the older ones
