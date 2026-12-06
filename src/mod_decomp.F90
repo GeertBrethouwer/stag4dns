@@ -26,7 +26,7 @@ module mod_decomp
   use mpi
   use, intrinsic :: iso_c_binding
   use mod_types
-  use mod_param, only: transpose_lib
+  use mod_param, only: transpose_lib, tr_chunks
   use mod_timer, only: tic, toc
 #ifdef _OPENACC
   use openacc
@@ -50,6 +50,9 @@ module mod_decomp
   logical :: use_nccl = .false.
   type(c_ptr) :: nc_cart = c_null_ptr, nc_x = c_null_ptr, nc_z = c_null_ptr
   integer(c_intptr_t) :: nstream = 0
+  ! pipelined slab transposes: NCCL on OpenACC queue q_comm, unpacking on q_unp (packing: synchronous queue)
+  integer, parameter :: q_comm = 2, q_unp = 3
+  integer(c_intptr_t) :: nstream_c = 0
 #ifdef _NCCL
   interface
     integer(c_int) function s4_set_device(dev) bind(C, name='s4_set_device')
@@ -90,6 +93,14 @@ module mod_decomp
       type(c_ptr), value :: sa, sb, ra, rb, comm
       integer(c_long_long), value :: n
       integer(c_int), value :: dp, dm
+      integer(c_intptr_t), value :: stream
+    end function
+    integer(c_int) function s4_nccl_alltoall_s(sb, rb, cnt, stride, nranks, comm, stream) &
+        bind(C, name='s4_nccl_alltoall_s')
+      import :: c_int, c_ptr, c_long_long, c_intptr_t
+      type(c_ptr), value :: sb, rb, comm
+      integer(c_long_long), value :: cnt, stride
+      integer(c_int), value :: nranks
       integer(c_intptr_t), value :: stream
     end function
     subroutine s4_nccl_errstr(code, buf, len) bind(C, name='s4_nccl_errstr')
@@ -240,6 +251,7 @@ contains
     if (use_nccl) then
 #ifdef _GPU
       nstream = int(acc_get_cuda_stream(acc_async_sync), c_intptr_t)
+      nstream_c = int(acc_get_cuda_stream(q_comm), c_intptr_t)
 #endif
       call nccl_comm(comm_cart, nc_cart)
       call nccl_comm(comm_x, nc_x)
@@ -363,6 +375,29 @@ contains
     call MPI_Alltoall(sb, blk, MPI_DOUBLE_PRECISION, rb, blk, MPI_DOUBLE_PRECISION, comm, ierr)
     !$acc end host_data
   end subroutine alltoall_dev
+  !
+  ! one piece of a pipelined slab transpose in comm_z: sb(p*blk+off+1 : p*blk+off+cnt) -> rank p,
+  ! rb(p*blk+off+1 : ...) <- rank p; enqueued on queue q_comm, no wait (NCCL only)
+  subroutine alltoall_piece(sb, rb, ntot, off, cnt, blk)
+    integer,  intent(in) :: ntot, off, cnt, blk
+    real(rp), intent(inout), target :: sb(ntot), rb(ntot)
+#ifdef _NCCL
+    integer :: ierr
+    !$acc host_data use_device(sb, rb)
+    ierr = s4_nccl_alltoall_s(c_loc(sb(off+1)), c_loc(rb(off+1)), int(cnt, c_long_long), &
+                              int(blk, c_long_long), p2, nc_z, nstream_c)
+    !$acc end host_data
+    call nccl_check(ierr, 'NCCL all-to-all (transpose piece)')
+#else
+    call abort_run('alltoall_piece needs NCCL')
+#endif
+  end subroutine alltoall_piece
+  !
+  ! number of pieces of the slab transposes (pipelining needs NCCL)
+  integer function tr_pieces()
+    tr_pieces = 1
+    if (use_nccl) tr_pieces = max(1, min(tr_chunks, ny))
+  end function tr_pieces
   !
   !---------------------------------------------------------------------
   ! halo exchange in x and z (periodic) of a field with full y range
@@ -701,7 +736,7 @@ contains
   subroutine transpose_y_to_s(ay, as)
     real(rp), intent(in)  :: ay(nxl, ny, nzl)
     real(rp), intent(out) :: as(nz, nxs, ny)
-    integer :: i, j, k, r, blk, nxs_, ny_, nzl_
+    integer :: i, j, k, r, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
     nxs_ = nxs; ny_ = ny; nzl_ = nzl
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
@@ -715,33 +750,61 @@ contains
       return
     end if
     blk = nxs*ny*nzl
-    !$acc parallel loop collapse(4) default(present)
-    do r = 0, p2-1
-      do j = 1, ny_
+    nch = tr_pieces()
+    qu = 0
+#ifdef _OPENACC
+    qu = acc_async_sync
+    if (nch > 1) qu = q_unp
+#endif
+    ! pieces j = ja..jb: packing (synchronous queue) of piece c overlaps NCCL (q_comm) of piece c-1 and
+    ! unpacking (q_unp) of piece c-2
+    nib = (nxs_+7)/8; nkb = (nzl_+31)/32
+    do c = 1, nch
+      ja = (c-1)*ny_/nch + 1; jb = c*ny_/nch
+      ! packing in 8 x 32 tiles of (i, k): writes contiguous in k, reads of the tile from the L1 cache
+      !$acc parallel loop gang collapse(4) vector_length(256) default(present)
+      do r = 0, p2-1
+        do j = ja, jb
+          do ib = 0, nib-1
+            do kb = 0, nkb-1
+              !$acc loop vector collapse(2) private(i, k)
+              do ii = 1, 8
+                do kk = 1, 32
+                  i = ib*8 + ii; k = kb*32 + kk
+                  if (i <= nxs_ .and. k <= nzl_) &
+                    tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = ay(r*nxs_+i, j, k)
+                end do
+              end do
+            end do
+          end do
+        end do
+      end do
+      if (nch == 1) then
+        call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+      else
+        call alltoall_piece(tbuf_s, tbuf_r, size(tbuf_s), nxs_*nzl_*(ja-1), nxs_*nzl_*(jb-ja+1), blk)
+        !$acc wait(q_comm) async(q_unp)
+      end if
+      !$acc parallel loop collapse(4) default(present) async(qu)
+      do j = ja, jb
         do i = 1, nxs_
-          do k = 1, nzl_
-            tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = ay(r*nxs_+i, j, k)
+          do r = 0, p2-1
+            do k = 1, nzl_
+              as(r*nzl_+k, i, j) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
+            end do
           end do
         end do
       end do
     end do
-    call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
-    !$acc parallel loop collapse(4) default(present)
-    do j = 1, ny_
-      do i = 1, nxs_
-        do r = 0, p2-1
-          do k = 1, nzl_
-            as(r*nzl_+k, i, j) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
-          end do
-        end do
-      end do
-    end do
+    if (nch > 1) then
+      !$acc wait(q_unp)
+    end if
   end subroutine transpose_y_to_s
   !
   subroutine transpose_s_to_y(as, ay)
     real(rp), intent(in)  :: as(nz, nxs, ny)
     real(rp), intent(out) :: ay(nxl, ny, nzl)
-    integer :: i, j, k, r, blk, nxs_, ny_, nzl_
+    integer :: i, j, k, r, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
     nxs_ = nxs; ny_ = ny; nzl_ = nzl
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
@@ -755,26 +818,52 @@ contains
       return
     end if
     blk = nxs*ny*nzl
-    !$acc parallel loop collapse(4) default(present)
-    do j = 1, ny_
-      do i = 1, nxs_
-        do r = 0, p2-1
-          do k = 1, nzl_
-            tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = as(r*nzl_+k, i, j)
+    nch = tr_pieces()
+    qu = 0
+#ifdef _OPENACC
+    qu = acc_async_sync
+    if (nch > 1) qu = q_unp
+#endif
+    nib = (nxs_+31)/32; nkb = (nzl_+7)/8
+    do c = 1, nch
+      ja = (c-1)*ny_/nch + 1; jb = c*ny_/nch
+      !$acc parallel loop collapse(4) default(present)
+      do j = ja, jb
+        do i = 1, nxs_
+          do r = 0, p2-1
+            do k = 1, nzl_
+              tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = as(r*nzl_+k, i, j)
+            end do
+          end do
+        end do
+      end do
+      if (nch == 1) then
+        call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+      else
+        call alltoall_piece(tbuf_s, tbuf_r, size(tbuf_s), nxs_*nzl_*(ja-1), nxs_*nzl_*(jb-ja+1), blk)
+        !$acc wait(q_comm) async(q_unp)
+      end if
+      ! unpacking in 32 x 8 tiles of (i, k): writes contiguous in i, reads of the tile from the L1 cache
+      !$acc parallel loop gang collapse(4) vector_length(256) default(present) async(qu)
+      do r = 0, p2-1
+        do j = ja, jb
+          do kb = 0, nkb-1
+            do ib = 0, nib-1
+              !$acc loop vector collapse(2) private(i, k)
+              do kk = 1, 8
+                do ii = 1, 32
+                  i = ib*32 + ii; k = kb*8 + kk
+                  if (i <= nxs_ .and. k <= nzl_) &
+                    ay(r*nxs_+i, j, k) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
+                end do
+              end do
+            end do
           end do
         end do
       end do
     end do
-    call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
-    !$acc parallel loop collapse(4) default(present)
-    do r = 0, p2-1
-      do k = 1, nzl_
-        do j = 1, ny_
-          do i = 1, nxs_
-            ay(r*nxs_+i, j, k) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
-          end do
-        end do
-      end do
-    end do
+    if (nch > 1) then
+      !$acc wait(q_unp)
+    end if
   end subroutine transpose_s_to_y
 end module mod_decomp

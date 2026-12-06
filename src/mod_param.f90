@@ -104,6 +104,10 @@ module mod_param
   !  zmarch = .false. with 128 registers 48.2 ms, zmarch = .true. 54.1 ms)
   logical :: zmarch = .false.
   integer :: kchunk = 16
+  ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
+  ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
+  ! (1 = in one piece, without overlap)
+  integer :: tr_chunks = 4
   logical :: cudecomp_enable_nccl = .true., cudecomp_enable_nvshmem = .false.
   !
   ! derived quantities
@@ -142,7 +146,7 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk
+                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -229,6 +233,8 @@ contains
     end do
     if (is_buoyant) write(*,fr) 'gravity direction (unit vector)', gvec
     write(*,f1) 'output directory', trim(data_dir)
+    if (tr_chunks > 1) &
+      write(*,'(a,i0,a)') '  slab transposes (NCCL): ', tr_chunks, ' pieces, packing overlapped with NCCL (tr_chunks)'
     if (kchunk > 1) then
       write(*,'(a,i0,a)') '  rhs kernels: runs of ', kchunk, ' z points per thread (kchunk)'
     else if (zmarch) then

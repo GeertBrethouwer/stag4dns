@@ -6,7 +6,7 @@
  * ncclCommDestroy, ncclGetErrorString; NCCL >= 2.7) are declared below instead of including nccl.h, so that no
  * include path is needed: the library comes with the NVIDIA HPC SDK (link with -cudalib=nccl).
  * All operations are enqueued on the given CUDA stream (the synchronous OpenACC queue of stag4dns) and the
- * stream is synchronised before returning.
+ * stream is synchronised before returning, except in s4_nccl_alltoall_s (chunks of the pipelined transposes).
  */
 #include <stddef.h>
 #include <string.h>
@@ -62,6 +62,22 @@ int s4_nccl_alltoall(const double *s, double *r, long long blk, int nranks, void
   int e2 = ncclGroupEnd();
   if (!e) e = e2;
   if (!e) e = cudaStreamSynchronize((cudaStream_t)stream) ? -1 : 0;
+  return e;
+}
+
+/* one chunk of a pipelined all-to-all: cnt doubles at s + p*stride go to rank p, cnt doubles from rank p go
+ * to r + p*stride.  Only enqueued on the stream (no synchronisation): the caller orders the next steps on the
+ * GPU (OpenACC wait ... async) and waits at the end. */
+int s4_nccl_alltoall_s(const double *s, double *r, long long cnt, long long stride, int nranks, void *comm,
+                       void *stream) {
+  int e = ncclGroupStart();
+  for (int p = 0; p < nranks && !e; ++p) {
+    e = ncclSend(s + (size_t)p * stride, (size_t)cnt, s4_ncclFloat64, p, (ncclComm_t)comm, (cudaStream_t)stream);
+    if (!e) e = ncclRecv(r + (size_t)p * stride, (size_t)cnt, s4_ncclFloat64, p, (ncclComm_t)comm,
+                         (cudaStream_t)stream);
+  }
+  int e2 = ncclGroupEnd();
+  if (!e) e = e2;
   return e;
 }
 

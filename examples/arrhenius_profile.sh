@@ -22,6 +22,8 @@
 #   LOOPS       loop orders to compare: &parallel items (default "kchunk=16 kchunk=32 kchunk=0";
 #               kchunk=0 means zmarch=.false.; zmarch=.true. also possible)
 #   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 3: u, v, w)
+#   TR_CHUNKS   values of tr_chunks (&parallel, pieces of the slab transposes) to time in section 6
+#               (default "1 2 4 8"; "" = none); NSTEP_TR steps each (default 10)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
 # of the default build (register limit of configs/arrhenius.mk) with the loop order of input.nml.
 #
@@ -38,6 +40,8 @@ module load GPU/buildenv-nvhpc/25.9-cu13.0
 
 S4=${S4:-$HOME/stag4dns}
 NSTEP_NSYS=${NSTEP_NSYS:-20}
+TR_CHUNKS=${TR_CHUNKS-1 2 4 8}
+NSTEP_TR=${NSTEP_TR:-10}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
 MAXREGS=${MAXREGS-0}
@@ -225,6 +229,27 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
     fi
     } >> $SUM
   done; done
+fi
+
+# ---- 6. pieces of the slab transposes (tr_chunks): timers of short runs without profiler
+if [ -n "$TR_CHUNKS" ]; then
+  {
+  echo; echo "==================== 6. slab transposes in tr_chunks pieces ($NSTEP_TR steps each, no profiler) ===================="
+  printf '%-10s %12s %12s %12s\n' tr_chunks "s/step" "transpose" "projection"
+  } >> $SUM
+  for t in $TR_CHUNKS; do
+    V=$OUT/tr_$t; mkdir -p $V/data; cd $V
+    mknml $V $NSTEP_TR
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:tr_chunks=$t
+    echo "== tr_chunks=$t"
+    srun --mpi=pmix env $NCCL_TASK_ENV $X > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+    tr=$(awk '$1=="poisson:transpose"{print $6}' run.log | tail -1)
+    pr=$(awk '$1=="projection"{print $6}' run.log | tail -1)
+    printf '%-10s %12s %12s %12s\n' $t "${st:-failed}" "$tr" "$pr" >> $SUM
+  done
+  echo "(transpose, projection: s per step, average over the ranks)" >> $SUM
 fi
 
 echo "done: send $SUM"
