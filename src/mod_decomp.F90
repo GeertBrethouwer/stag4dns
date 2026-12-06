@@ -155,6 +155,18 @@ contains
     allocate(hbuf_s(nh), hbuf_r(nh), tbuf_s(nxl*ny*nzl), tbuf_r(nxl*ny*nzl))
     hbuf_s = 0; hbuf_r = 0; tbuf_s = 0; tbuf_r = 0
     !$acc enter data copyin(hbuf_s, hbuf_r, tbuf_s, tbuf_r)
+    ! one exchange of each kind before the time steps: NCCL (and GPU-aware MPI) set up the
+    ! connection to a peer at the first message (P2P/CUMEM on a GH200 node: ~0.1-0.7 s), which
+    ! otherwise falls into the first time step and the timers
+    if (p1 > 1) then
+      call sendrecv_dev(hbuf_s, hbuf_r, ng*nyt*nzl, nbr_xp, nbr_xm, 11)
+      call sendrecv_dev(hbuf_s, hbuf_r, ng*nyt*nzl, nbr_xm, nbr_xp, 12)
+      call alltoall_dev(tbuf_s, tbuf_r, size(tbuf_s)/p1, size(tbuf_s), comm_x)
+    end if
+    if (p2 > 1) then
+      call sendrecv2_dev(hbuf_s, hbuf_r, size(hbuf_s), 3*ng*nyt*(nxl+2*ng), nbr_zp, nbr_zm)
+      call alltoall_dev(tbuf_s, tbuf_r, size(tbuf_s)/p2, size(tbuf_s), comm_z)
+    end if
   end subroutine decomp_init
   !
   ! one GPU per MPI rank: round-robin over the node-local ranks

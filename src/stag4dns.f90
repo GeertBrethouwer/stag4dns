@@ -138,6 +138,7 @@ program stag4dns
   call log_line()
   !
   ! ---------------------------------------------------------------- time loop
+  call timer_reset()   ! the timers cover the time steps only
   wt0 = MPI_Wtime()
   tlast_stat = time
   last_k = -1

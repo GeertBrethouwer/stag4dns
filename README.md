@@ -51,6 +51,7 @@ tools/check_smode.py decay rate / phase speed of a scalar mode from the time sam
 tools/nml_set.py     copy of input.nml with items overridden (used by examples/arrhenius_profile.sh)
 tools/ncu_summary.py compact table of an Nsight Compute metrics export
 tools/nsys_gaps.py   idle time, stream overlap and NCCL kernels on the GPU timeline of an Nsight Systems report
+tools/nsys_idle.py   host activity (CUDA API calls, OpenACC constructs) during the GPU idle gaps (nsys SQLite export)
 configs/             arrhenius.mk, generic_gpu.mk (make CONFIG=...)
 examples/            ts_wave, ts_wave_7500, scalar_check, vertical_channel, rayleigh_benard, scalar_mode,
                      startup, retau180 (input.nml, check scripts); arrhenius_job.sh

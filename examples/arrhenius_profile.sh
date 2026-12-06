@@ -146,6 +146,9 @@ if [ -n "$NSYS" ]; then
     $NSYS stats -q -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>/dev/null \
       || $NSYS stats -q -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>/dev/null
     python3 $S4/tools/nsys_gaps.py gputrace.csv mom_core || echo "(timeline analysis failed)"
+    echo; echo "---- what rank 0 does on the host while its GPU is idle"
+    [ -f rank0.sqlite ] || $NSYS export --type sqlite -o rank0.sqlite rank0.nsys-rep > /dev/null 2>&1
+    python3 $S4/tools/nsys_idle.py rank0.sqlite mom_core 20 || echo "(idle analysis failed)"
     echo; echo "---- CUDA API calls of rank 0 (host time, e.g. waiting in cudaStreamSynchronize)"
     K=$($NSYS stats -q -r cuda_api_sum rank0.nsys-rep 2>/dev/null)
     [ -n "$K" ] || K=$($NSYS stats -q -r cudaapisum rank0.nsys-rep 2>/dev/null)

@@ -12,7 +12,7 @@ module mod_timer
   use mod_types
   implicit none
   private
-  public :: tic, toc, timer_report, timers_on, timers_sync
+  public :: tic, toc, timer_report, timer_reset, timers_on, timers_sync
   integer, parameter :: ntmax = 40
   logical :: timers_on = .true.
   logical :: timers_sync = .true.   ! wait for the GPU before reading the clock
@@ -34,6 +34,11 @@ contains
     end if
     nt = nt + 1; tname(nt) = name; tindex = nt
   end function tindex
+  !
+  ! forget the times so far (start-up), keep the names
+  subroutine timer_reset()
+    ttot = 0; ncall = 0
+  end subroutine timer_reset
   !
   subroutine tic(name)
     character(len=*), intent(in) :: name
