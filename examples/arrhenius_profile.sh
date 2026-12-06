@@ -142,6 +142,14 @@ if [ -n "$NSYS" ]; then
     K=$($NSYS stats -q -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>/dev/null)
     [ -n "$K" ] || K=$($NSYS stats -q -r gpumemtimesum rank0.nsys-rep 2>/dev/null)
     echo; echo "$K" | head -20
+    echo; echo "---- GPU timeline of rank 0: idle time, overlap of streams, what the NCCL kernels follow"
+    $NSYS stats -q -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>/dev/null \
+      || $NSYS stats -q -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>/dev/null
+    python3 $S4/tools/nsys_gaps.py gputrace.csv mom_core || echo "(timeline analysis failed)"
+    echo; echo "---- CUDA API calls of rank 0 (host time, e.g. waiting in cudaStreamSynchronize)"
+    K=$($NSYS stats -q -r cuda_api_sum rank0.nsys-rep 2>/dev/null)
+    [ -n "$K" ] || K=$($NSYS stats -q -r cudaapisum rank0.nsys-rep 2>/dev/null)
+    echo "$K" | head -22
   else
     echo "no report: see $OUT/nsys/run.log"; tail -20 run.log
   fi
