@@ -249,7 +249,11 @@ if [ -n "$TR_CHUNKS" ]; then
     pr=$(awk '$1=="projection"{print $6}' run.log | tail -1)
     printf '%-10s %12s %12s %12s\n' $t "${st:-failed}" "$tr" "$pr" >> $SUM
   done
-  echo "(transpose, projection: s per step, average over the ranks)" >> $SUM
+  {
+  echo "(transpose, projection: s per step, average over the ranks)"
+  echo "last log line of each run (must agree up to round-off):"
+  for t in $TR_CHUNKS; do echo "  tr_chunks=$t: $(grep -E '^ +step ' $OUT/tr_$t/run.log | tail -1)"; done
+  } >> $SUM
 fi
 
 echo "done: send $SUM"
