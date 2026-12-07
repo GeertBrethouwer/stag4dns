@@ -24,10 +24,13 @@ module mod_fft
 #endif
   implicit none
   private
-  public :: fft_init, fft_finalize, fft_x_fwd, fft_x_bwd, fft_z_fwd, fft_z_bwd
+  public :: fft_init, fft_finalize, fft_x_fwd, fft_x_bwd, fft_z_fwd, fft_z_bwd, fft_z_fwd_c, fft_z_bwd_c, czb
+  ! z-transforms in complex form (slab Poisson solver): czb(m+1, i, j) = c_m, m = 0..nz/2, of the
+  ! z-line (i, j); the band solve works on czb directly (no conversion to the half-complex layout)
+  complex(rp), allocatable :: czb(:,:,:)
 #ifdef _GPU
   integer :: pxf, pxb, pzf, pzb
-  complex(rp), allocatable :: cxb(:,:,:), czb(:,:,:)
+  complex(rp), allocatable :: cxb(:,:,:)
 #else
   include 'fftw3.f03'
   type(c_ptr) :: pxf, pxb, pzf, pzb
@@ -56,6 +59,8 @@ contains
     istat = istat + cufftSetStream(pzb, istream)
     if (istat /= 0) write(*,*) 'stag4dns WARNING: cuFFT plan creation returned ', istat
 #else
+    allocate(czb(nz/2+1, nxl, nyz))
+    !$acc enter data create(czb)
     ! x: also executed on the y-pencil (slab Poisson solver), hence FFTW_UNALIGNED
     pxf = fftw_plan_many_r2r(1, [nx], nyx*nzl, px, [nx], 1, nx, px, [nx], 1, nx, [FFTW_R2HC], &
                              ior(FFTW_ESTIMATE, FFTW_UNALIGNED))
@@ -74,6 +79,8 @@ contains
     !$acc exit data delete(cxb, czb)
     deallocate(cxb, czb)
 #else
+    !$acc exit data delete(czb)
+    deallocate(czb)
     call fftw_destroy_plan(pxf); call fftw_destroy_plan(pxb)
     call fftw_destroy_plan(pzf); call fftw_destroy_plan(pzb)
 #endif
@@ -186,4 +193,62 @@ contains
     call fftw_execute_r2r(pzb, pz, pz)
 #endif
   end subroutine fft_z_bwd
+  !
+  ! forward z-transform into czb (pz unchanged on the GPU)
+  subroutine fft_z_fwd_c(pz)
+    real(rp), intent(inout) :: pz(nz, nxl, nyz)
+#ifdef _GPU
+    integer :: istat
+    !$acc host_data use_device(pz, czb)
+    istat = cufftExecD2Z(pzf, pz, czb)
+    !$acc end host_data
+#else
+    integer :: i, j, m, n
+    real(rp) :: re, im
+    n = nz
+    call fftw_execute_r2r(pzf, pz, pz)
+    !$acc parallel loop collapse(3) default(present) private(re, im)
+    do j = 1, nyz
+      do i = 1, nxl
+        do m = 0, n/2
+          re = pz(m+1,i,j)
+          if (m == 0 .or. m == n/2) then
+            im = 0._rp
+          else
+            im = pz(n-m+1,i,j)
+          end if
+          czb(m+1,i,j) = cmplx(re, im, rp)
+        end do
+      end do
+    end do
+#endif
+  end subroutine fft_z_fwd_c
+  !
+  ! backward z-transform of czb (imaginary parts of m = 0 and nz/2 must be zero) into pz
+  subroutine fft_z_bwd_c(pz)
+    real(rp), intent(inout) :: pz(nz, nxl, nyz)
+#ifdef _GPU
+    integer :: istat
+    !$acc host_data use_device(pz, czb)
+    istat = cufftExecZ2D(pzb, czb, pz)
+    !$acc end host_data
+#else
+    integer :: i, j, k, m, n
+    n = nz
+    !$acc parallel loop collapse(3) default(present)
+    do j = 1, nyz
+      do i = 1, nxl
+        do k = 1, n
+          m = k-1
+          if (m <= n/2) then
+            pz(k,i,j) = real(czb(m+1,i,j), rp)
+          else
+            pz(k,i,j) = aimag(czb(n-m+1,i,j))
+          end if
+        end do
+      end do
+    end do
+    call fftw_execute_r2r(pzb, pz, pz)
+#endif
+  end subroutine fft_z_bwd_c
 end module mod_fft

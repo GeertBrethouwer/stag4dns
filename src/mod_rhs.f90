@@ -277,21 +277,24 @@ contains
   end subroutine divergence
   !
   !---------------------------------------------------------------------
-  ! projection step  u = u - fac*grad(p)   (p needs x/z halos)
+  ! projection step  u = u - fac*grad(p) + du   (p needs x/z halos; du: shift of u, constant flow rate)
   !---------------------------------------------------------------------
-  subroutine correct_vel(u, v, w, p, gpt, dx, dz, fac)
+  subroutine correct_vel(u, v, w, p, gpt, dx, dz, fac, du)
     real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
     real(rp), intent(in) :: p(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), intent(in) :: gpt(-nbmax:nbmax,0:ny), dx, dz, fac
+    real(rp), intent(in), optional :: du
     integer  :: i, j, k, m, nxl_, nzl_, ny_
-    real(rp) :: fx, fz, s
+    real(rp) :: fx, fz, s, sh
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     fx = fac/dx; fz = fac/dz
+    sh = 0._rp
+    if (present(du)) sh = du
     !$acc parallel loop collapse(3) default(present) private(s)
     do k = 1, nzl_
       do j = 1, ny_
         do i = 1, nxl_
-          u(i,j,k) = u(i,j,k) - fx*(a1*(p(i+1,j,k)-p(i,j,k)) - a3*(p(i+2,j,k)-p(i-1,j,k)))
+          u(i,j,k) = (u(i,j,k) - fx*(a1*(p(i+1,j,k)-p(i,j,k)) - a3*(p(i+2,j,k)-p(i-1,j,k)))) + sh
           w(i,j,k) = w(i,j,k) - fz*(a1*(p(i,j,k+1)-p(i,j,k)) - a3*(p(i,j,k+2)-p(i,j,k-1)))
           if (j < ny_) then
             s = 0._rp

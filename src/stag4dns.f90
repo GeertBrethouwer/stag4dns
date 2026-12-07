@@ -200,20 +200,14 @@ program stag4dns
         call toc('rk_update')
       end if
       call update_bcs(u, v, w, uwall_bot, uwall_top)
+      ! (constant flow rate: the shift of u is applied in the velocity correction, see cfr_shift)
       call tic('projection')
       if (visc_theta > 0._rp) then
-        call project_incremental(beta*dtc)
+        call project_incremental(beta*dtc, forcing == 'cfr')
       else
-        call project(beta*dtc)
+        call project(beta*dtc, forcing == 'cfr')
       end if
       call toc('projection')
-      if (forcing == 'cfr') then
-        call tic('cfr_forcing')
-        ub = bulk_velocity(u, hc)
-        call shift_u(ubulk - ub)
-        dpdx_app = (ubulk - ub)/(beta*dtc)
-        call toc('cfr_forcing')
-      end if
       call update_bcs(u, v, w, uwall_bot, uwall_top)
     end do
     call toc('step')
@@ -338,14 +332,17 @@ contains
   end subroutine rk_update_s
   !
   ! solve Lap(phi) = div(u*)/fac, u = u* - fac*grad(phi); p <- phi
-  subroutine project(fac)
+  subroutine project(fac, cfr)
     real(rp), intent(in) :: fac
+    logical, intent(in), optional :: cfr
     integer :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: du
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     call tic('proj:divergence')
     call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
     call toc('proj:divergence')
     call poisson_solve(py)
+    du = cfr_shift(fac, cfr)
     call tic('proj:correct')
     !$acc parallel loop collapse(3) default(present)
     do k = 1, nzl_
@@ -356,20 +353,23 @@ contains
       end do
     end do
     call halo_xz(p)
-    call correct_vel(u, v, w, p, gpt, dx, dz, fac)
+    call correct_vel(u, v, w, p, gpt, dx, dz, fac, du)
     call toc('proj:correct')
   end subroutine project
   !
   ! incremental version: phi = p(new) - p(old), u = u* - fac*grad(phi), p = p + phi
   ! (ru, no longer needed after the y-solves, holds phi with halos)
-  subroutine project_incremental(fac)
+  subroutine project_incremental(fac, cfr)
     real(rp), intent(in) :: fac
+    logical, intent(in), optional :: cfr
     integer :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: du
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     call tic('proj:divergence')
     call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
     call toc('proj:divergence')
     call poisson_solve(py)
+    du = cfr_shift(fac, cfr)
     call tic('proj:correct')
     !$acc parallel loop collapse(3) default(present)
     do k = 1, nzl_
@@ -381,23 +381,25 @@ contains
       end do
     end do
     call halo_xz2(ru, p)
-    call correct_vel(u, v, w, ru, gpt, dx, dz, fac)
+    call correct_vel(u, v, w, ru, gpt, dx, dz, fac, du)
     call toc('proj:correct')
   end subroutine project_incremental
   !
-  subroutine shift_u(du)
-    real(rp), intent(in) :: du
-    integer :: i, j, k, nxl_, nzl_, ny_
-    nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    !$acc parallel loop collapse(3) default(present)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          u(i,j,k) = u(i,j,k) + du
-        end do
-      end do
-    end do
-  end subroutine shift_u
+  ! constant flow rate: shift du = ubulk - ub of u, added in the velocity correction (one pass over u
+  ! less). ub is the bulk velocity of u* before the correction: the correction does not change it (the
+  ! x-gradient of the periodic phi has zero mean), up to round-off. Also sets dpdx_app.
+  real(rp) function cfr_shift(fac, cfr) result(du)
+    real(rp), intent(in) :: fac
+    logical, intent(in), optional :: cfr
+    du = 0._rp
+    if (.not. present(cfr)) return
+    if (.not. cfr) return
+    call tic('cfr_forcing')
+    ub = bulk_velocity(u, hc)
+    du = ubulk - ub
+    dpdx_app = (ubulk - ub)/fac
+    call toc('cfr_forcing')
+  end function cfr_shift
   !
   ! wall-normal gradient of a mean profile (cell centres) at both walls from the wall values
   subroutine wall_grad(pr, vb, vt, db, dt_)

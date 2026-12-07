@@ -72,9 +72,10 @@ contains
       ! (nz*nxs*ny = nz*nxl*nyz elements, the same batch of contiguous z-transforms)
       call tic('poisson:fft_x');     call fft_x_fwd(py);             call toc('poisson:fft_x')
       call tic('poisson:transpose'); call transpose_y_to_s(py, pz);  call toc('poisson:transpose')
-      call tic('poisson:fft_z');     call fft_z_fwd(pz);             call toc('poisson:fft_z')
-      call tic('poisson:band_solve');call band_solve_s(pz, band_wk, nz*nxs); call toc('poisson:band_solve')
-      call tic('poisson:fft_z');     call fft_z_bwd(pz);             call toc('poisson:fft_z')
+      ! z-transforms in complex form: the band solve works on their output czb directly
+      call tic('poisson:fft_z');     call fft_z_fwd_c(pz);           call toc('poisson:fft_z')
+      call tic('poisson:band_solve');call band_solve_s(czb, band_wk, (nz/2+1)*nxs); call toc('poisson:band_solve')
+      call tic('poisson:fft_z');     call fft_z_bwd_c(pz);           call toc('poisson:fft_z')
       call tic('poisson:transpose'); call transpose_s_to_y(pz, py);  call toc('poisson:transpose')
       call tic('poisson:fft_x');     call fft_x_bwd(py);             call toc('poisson:fft_x')
       return
@@ -192,22 +193,26 @@ contains
     end do
   end subroutine band_solve
   !
-  ! the same banded solve in the s-pencil (nz, nxs, ny), seen as ph(nf, ny) with nf = nz*nxs:
-  ! one thread per (kz, kx) pair, coalesced along kz; wk is the storage of band_wk
-  subroutine band_solve_s(ph, wk, nf)
-    integer,  intent(in)    :: nf
-    real(rp), intent(inout) :: ph(nf, ny), wk(nf, nbmax, ny)
-    real(rp) :: r(-nbmax:nbmax), lam, b, f, d, s, norm
-    integer  :: l, j, m, n, c, ny_, nz_, xo, ix, kz
-    logical  :: zmode
-    ny_ = ny; nz_ = nz; xo = xoffs
+  ! the same banded solve in the s-pencil, on the complex z-transforms czb (nz/2+1, nxs, ny) seen as
+  ! ph(nh, ny) with nh = (nz/2+1)*nxs: one thread per (kz, kx) pair, coalesced along kz; the real and
+  ! imaginary parts (cosine and sine modes) have the same matrix and are solved together; the
+  ! imaginary parts of kz = 0 and nz/2 are set to zero. wk is the storage of band_wk
+  subroutine band_solve_s(ph, wk, nh)
+    integer,     intent(in)    :: nh
+    complex(rp), intent(inout) :: ph(nh, ny)
+    real(rp),    intent(inout) :: wk(nh, nbmax, ny)
+    real(rp) :: r(-nbmax:nbmax), lam, br, bi, f, d, sr, si, norm
+    integer  :: l, j, m, n, c, ny_, nh_, h, xo, ix, kz
+    logical  :: zmode, imzero
+    ny_ = ny; h = nz/2 + 1; xo = xoffs; nh_ = nh
     norm = 1._rp/(real(nx,rp)*real(nz,rp))
     !$acc parallel loop gang vector default(present) private(r)
-    do l = 1, nf
-      kz = mod(l-1, nz_) + 1
-      ix = xo + (l-1)/nz_ + 1
-      lam   = lamx(ix) + lamz(kz)
-      zmode = (ix == 1 .and. kz == 1)
+    do l = 1, nh_
+      kz = mod(l-1, h) + 1
+      ix = xo + (l-1)/h + 1
+      lam    = lamx(ix) + lamz(kz)
+      zmode  = (ix == 1 .and. kz == 1)
+      imzero = (kz == 1 .or. kz == h)
       !$acc loop seq
       do j = 1, ny_
         !$acc loop seq
@@ -215,9 +220,11 @@ contains
           r(m) = lyp(m,j)
         end do
         r(0) = r(0) + lam
-        b = ph(l,j)*norm
+        br = real(ph(l,j), rp)*norm
+        bi = aimag(ph(l,j))*norm
+        if (imzero) bi = 0._rp
         if (zmode .and. j == ny_) then
-          r(:) = 0._rp; r(0) = 1._rp; b = 0._rp
+          r(:) = 0._rp; r(0) = 1._rp; br = 0._rp; bi = 0._rp
         end if
         !$acc loop seq
         do m = -nbmax, -1
@@ -229,7 +236,8 @@ contains
               do n = 1, nbmax
                 if (m+n <= nbmax) r(m+n) = r(m+n) - f*wk(l,n,c)
               end do
-              b = b - f*ph(l,c)
+              br = br - f*real(ph(l,c), rp)
+              bi = bi - f*aimag(ph(l,c))
             end if
           end if
         end do
@@ -238,16 +246,20 @@ contains
         do n = 1, nbmax
           wk(l,n,j) = r(n)*d
         end do
-        ph(l,j) = b*d
+        ph(l,j) = cmplx(br*d, bi*d, rp)
       end do
       !$acc loop seq
       do j = ny_-1, 1, -1
-        s = ph(l,j)
+        sr = real(ph(l,j), rp)
+        si = aimag(ph(l,j))
         !$acc loop seq
         do n = 1, nbmax
-          if (j+n <= ny_) s = s - wk(l,n,j)*ph(l,j+n)
+          if (j+n <= ny_) then
+            sr = sr - wk(l,n,j)*real(ph(l,j+n), rp)
+            si = si - wk(l,n,j)*aimag(ph(l,j+n))
+          end if
         end do
-        ph(l,j) = s
+        ph(l,j) = cmplx(sr, si, rp)
       end do
     end do
   end subroutine band_solve_s
