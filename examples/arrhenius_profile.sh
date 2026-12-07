@@ -252,7 +252,7 @@ if [ -n "$TR_CHUNKS" ]; then
   {
   echo "(transpose, projection: s per step, average over the ranks)"
   echo "last log line of each run (must agree up to round-off):"
-  for t in $TR_CHUNKS; do echo "  tr_chunks=$t: $(grep -E '^ +step ' $OUT/tr_$t/run.log | tail -1)"; done
+  for t in $TR_CHUNKS; do echo "  tr_chunks=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/tr_$t/run.log | tail -1)"; done
   } >> $SUM
 fi
 
