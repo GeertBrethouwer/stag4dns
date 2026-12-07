@@ -8,7 +8,7 @@ module mod_diag
   use mod_decomp
   implicit none
   private
-  public :: conv_rate, bulk_velocity, kinetic_energy, perturbation_energy, max_divergence, plane_profiles, nprof, &
+  public :: conv_rate, bulk_velocity, bulk_from_sum, kinetic_energy, perturbation_energy, max_divergence, plane_profiles, nprof, &
             mode_energy, grad_max, mean_profile, kconv
   integer, parameter :: nprof = 7   ! <u>,<v>,<w>,<uu>,<vv>,<ww>,<uv>
   ! largest modified wavenumber (times the grid spacing) of the 4th-order convection operator:
@@ -21,17 +21,19 @@ contains
   function conv_rate(u, v, w, hc, dx, dz) result(gmax)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
     real(rp), intent(in)  :: hc(jlo:jhi), dx, dz
-    real(rp) :: gmax, smax, s, idx, idz
+    real(rp) :: gmax, smax, s, idx, idz, h
     integer  :: i, j, k, ierr, nxl_, nzl_, ny_
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz
     smax = 0._rp
-    !$acc parallel loop collapse(3) default(present) reduction(max:smax) private(s)
+    !$acc parallel loop gang collapse(2) default(present) private(h) reduction(max:smax)
     do k = 1, nzl_
       do j = 1, ny_
+        h = hc(j)
+        !$acc loop vector private(s) reduction(max:smax)
         do i = 1, nxl_
           s = abs(u(i,j,k))*idx + abs(w(i,j,k))*idz &
-            + 0.5_rp*(abs(v(i,j,k))+abs(v(i,j-1,k)))/hc(j)
+            + 0.5_rp*(abs(v(i,j,k))+abs(v(i,j-1,k)))/h
           smax = max(smax, s)
         end do
       end do
@@ -62,25 +64,36 @@ contains
   ! volume-averaged streamwise velocity
   function bulk_velocity(u, hc) result(ub)
     real(rp), intent(in) :: u(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), hc(jlo:jhi)
-    real(rp) :: ub, s, g, vol
-    integer  :: i, j, k, ierr, nxl_, nzl_, ny_
+    real(rp) :: ub, s, h
+    integer  :: i, j, k, nxl_, nzl_, ny_
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     s = 0._rp
-    !$acc parallel loop collapse(3) default(present) reduction(+:s)
+    ! gang over (k, j), vector over i (a reduction over collapse(3) is capped at 65535 gangs)
+    !$acc parallel loop gang collapse(2) default(present) private(h) reduction(+:s)
     do k = 1, nzl_
       do j = 1, ny_
+        h = hc(j)
+        !$acc loop vector reduction(+:s)
         do i = 1, nxl_
-          s = s + u(i,j,k)*hc(j)
+          s = s + u(i,j,k)*h
         end do
       end do
     end do
+    ub = bulk_from_sum(s, hc)
+  end function bulk_velocity
+  !
+  ! bulk velocity from the local sums of u*hc of the ranks
+  function bulk_from_sum(s, hc) result(ub)
+    real(rp), intent(in) :: s, hc(jlo:jhi)
+    real(rp) :: ub, g, vol
+    integer  :: j, ierr
     call MPI_Allreduce(s, g, 1, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
     vol = 0._rp
     do j = 1, ny
       vol = vol + hc(j)
     end do
     ub = g/(vol*real(nx,rp)*real(nz,rp))
-  end function bulk_velocity
+  end function bulk_from_sum
   !
   ! 0.5 <u_i u_i> (volume average, metric weighted)
   function kinetic_energy(u, v, w, hc, hf) result(e)
@@ -203,9 +216,10 @@ contains
     integer  :: i, j, k, ierr, nxl_, nzl_, ny_
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     s = 0._rp
-    !$acc parallel loop collapse(3) default(present) reduction(max:s)
+    !$acc parallel loop gang collapse(2) default(present) reduction(max:s)
     do k = 1, nzl_
       do j = 1, ny_
+        !$acc loop vector reduction(max:s)
         do i = 1, nxl_
           s = max(s, abs(d(i,j,k)))
         end do

@@ -336,13 +336,20 @@ contains
     real(rp), intent(in) :: fac
     logical, intent(in), optional :: cfr
     integer :: i, j, k, nxl_, nzl_, ny_
-    real(rp) :: du
+    real(rp) :: du, usum
+    logical :: docfr
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    docfr = .false.; usum = 0._rp
+    if (present(cfr)) docfr = cfr
     call tic('proj:divergence')
-    call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
+    if (docfr) then
+      call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py, hc, usum)   ! + local sum of u*hc
+    else
+      call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
+    end if
     call toc('proj:divergence')
     call poisson_solve(py)
-    du = cfr_shift(fac, cfr)
+    du = cfr_shift(fac, docfr, usum)
     call tic('proj:correct')
     !$acc parallel loop collapse(3) default(present)
     do k = 1, nzl_
@@ -363,13 +370,20 @@ contains
     real(rp), intent(in) :: fac
     logical, intent(in), optional :: cfr
     integer :: i, j, k, nxl_, nzl_, ny_
-    real(rp) :: du
+    real(rp) :: du, usum
+    logical :: docfr
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    docfr = .false.; usum = 0._rp
+    if (present(cfr)) docfr = cfr
     call tic('proj:divergence')
-    call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
+    if (docfr) then
+      call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py, hc, usum)   ! + local sum of u*hc
+    else
+      call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
+    end if
     call toc('proj:divergence')
     call poisson_solve(py)
-    du = cfr_shift(fac, cfr)
+    du = cfr_shift(fac, docfr, usum)
     call tic('proj:correct')
     !$acc parallel loop collapse(3) default(present)
     do k = 1, nzl_
@@ -387,15 +401,15 @@ contains
   !
   ! constant flow rate: shift du = ubulk - ub of u, added in the velocity correction (one pass over u
   ! less). ub is the bulk velocity of u* before the correction: the correction does not change it (the
-  ! x-gradient of the periodic phi has zero mean), up to round-off. Also sets dpdx_app.
-  real(rp) function cfr_shift(fac, cfr) result(du)
-    real(rp), intent(in) :: fac
-    logical, intent(in), optional :: cfr
+  ! x-gradient of the periodic phi has zero mean), up to round-off. usum is the local sum of u*hc,
+  ! computed in the divergence kernel. Also sets dpdx_app.
+  real(rp) function cfr_shift(fac, cfr, usum) result(du)
+    real(rp), intent(in) :: fac, usum
+    logical, intent(in) :: cfr
     du = 0._rp
-    if (.not. present(cfr)) return
     if (.not. cfr) return
     call tic('cfr_forcing')
-    ub = bulk_velocity(u, hc)
+    ub = bulk_from_sum(usum, hc)
     du = ubulk - ub
     dpdx_app = (ubulk - ub)/fac
     call toc('cfr_forcing')

@@ -250,16 +250,43 @@ contains
   end subroutine add_buoyancy
   !
   !---------------------------------------------------------------------
-  ! divergence at cell centres (times fac), written into a y-pencil array
+  ! divergence at cell centres (times fac), written into a y-pencil array;
+  ! optionally (hc and usum present) also the local sum of u*hc over the rank (bulk velocity of the
+  ! constant-flow-rate forcing, without a separate pass over u)
   !---------------------------------------------------------------------
-  subroutine divergence(u, v, w, dvt, dx, dz, fac, d)
+  subroutine divergence(u, v, w, dvt, dx, dz, fac, d, hc, usum)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
     real(rp), intent(in)  :: dvt(-nbmax:nbmax,1:ny), dx, dz, fac
     real(rp), intent(out) :: d(nxl, ny, nzl)
+    real(rp), intent(in),  optional :: hc(jlo:jhi)
+    real(rp), intent(out), optional :: usum
     integer  :: i, j, k, m, nxl_, nzl_, ny_
-    real(rp) :: idx, idz, s
+    real(rp) :: idx, idz, s, su, h
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz
+    if (present(usum)) then
+      ! gang over (k, j), vector over i: a reduction over collapse(3) is capped at 65535 gangs
+      su = 0._rp
+      !$acc parallel loop gang collapse(2) default(present) private(h) reduction(+:su)
+      do k = 1, nzl_
+        do j = 1, ny_
+          h = hc(j)
+          !$acc loop vector private(s) reduction(+:su)
+          do i = 1, nxl_
+            s = (a1*(u(i,j,k)-u(i-1,j,k)) - a3*(u(i+1,j,k)-u(i-2,j,k)))*idx &
+              + (a1*(w(i,j,k)-w(i,j,k-1)) - a3*(w(i,j,k+1)-w(i,j,k-2)))*idz
+            !$acc loop seq
+            do m = -nbmax, nbmax
+              s = s + dvt(m,j)*v(i,j+m,k)
+            end do
+            d(i,j,k) = s*fac
+            su = su + u(i,j,k)*h
+          end do
+        end do
+      end do
+      usum = su
+      return
+    end if
     !$acc parallel loop collapse(3) default(present) private(s)
     do k = 1, nzl_
       do j = 1, ny_

@@ -3,7 +3,7 @@
 !
 !   (Dx Gx + Dz Gz + Dy Gy) p = rhs
 !
-! x, z : half-complex FFTs; the 4th-order staggered Laplacian has the
+! x, z : FFTs (half-complex in the pencil path, complex in the slab path); the 4th-order staggered Laplacian has the
 !        modified wavenumber  lam(th) = -[ (9/4)sin(th/2) - (1/12)sin(3th/2) ]^2/d^2
 ! y    : for every (kx,kz) a real banded system (Lyp + lam I) p = rhs with
 !        half-bandwidth <= 4, solved by on-the-fly Gaussian elimination
@@ -12,10 +12,11 @@
 !        its last equation is replaced by p(ny) = 0.
 !
 ! Two data paths:
-!   slab (p1 = 1 and nx divisible by p2, the usual GPU set-up): x-FFT directly
-!        in the y-pencil, ONE all-to-all to the s-pencil (nz, nx/p2, ny) that
-!        holds all of z and y, z-FFT, banded y-solve and inverse z-FFT there,
-!        one all-to-all back, inverse x-FFT.  2 all-to-alls per solve.
+!   slab (p1 = 1, the usual GPU set-up): complex x-FFT (D2Z) directly in the y-pencil,
+!        ONE all-to-all of the complex x-modes to the s-pencil (nz, nxs, ny) that holds
+!        all of z and y, complex z-FFT (Z2Z), banded y-solve on the complex (kx, kz) modes
+!        and inverse z-FFT there, one all-to-all back, inverse x-FFT (Z2D).
+!        2 all-to-alls per solve, no conversion kernels.
 !   pencil (otherwise): y->x, x-FFT, x->y, y->z, z-FFT, z->y, y-solve and back.
 !        8 transposes per solve, 4 of them inside comm_z and 4 inside comm_x.
 !-----------------------------------------------------------------------
@@ -68,16 +69,14 @@ contains
   subroutine poisson_solve(py)
     real(rp), intent(inout) :: py(nxl, ny, nzl)
     if (slab) then
-      ! p1 = 1: py is (nx, ny, nzl), the shape of the x-pencil; the s-pencil uses the storage of pz
-      ! (nz*nxs*ny = nz*nxl*nyz elements, the same batch of contiguous z-transforms)
-      call tic('poisson:fft_x');     call fft_x_fwd(py);             call toc('poisson:fft_x')
-      call tic('poisson:transpose'); call transpose_y_to_s(py, pz);  call toc('poisson:transpose')
-      ! z-transforms in complex form: the band solve works on their output czb directly
-      call tic('poisson:fft_z');     call fft_z_fwd_c(pz);           call toc('poisson:fft_z')
-      call tic('poisson:band_solve');call band_solve_s(czb, band_wk, (nz/2+1)*nxs); call toc('poisson:band_solve')
-      call tic('poisson:fft_z');     call fft_z_bwd_c(pz);           call toc('poisson:fft_z')
-      call tic('poisson:transpose'); call transpose_s_to_y(pz, py);  call toc('poisson:transpose')
-      call tic('poisson:fft_x');     call fft_x_bwd(py);             call toc('poisson:fft_x')
+      ! p1 = 1: py is (nx, ny, nzl), the shape of the x-pencil
+      call tic('poisson:fft_x');     call fft_x_fwd_c(py);            call toc('poisson:fft_x')
+      call tic('poisson:transpose'); call transpose_y_to_s(cxb, czs); call toc('poisson:transpose')
+      call tic('poisson:fft_z');     call fft_s_fwd();                call toc('poisson:fft_z')
+      call tic('poisson:band_solve');call band_solve_s(czs, band_wk, nz*nxs); call toc('poisson:band_solve')
+      call tic('poisson:fft_z');     call fft_s_bwd();                call toc('poisson:fft_z')
+      call tic('poisson:transpose'); call transpose_s_to_y(czs, cxb); call toc('poisson:transpose')
+      call tic('poisson:fft_x');     call fft_x_bwd_c(py);            call toc('poisson:fft_x')
       return
     end if
     call tic('poisson:transpose'); call transpose_y_to_x(py, px); call toc('poisson:transpose')
@@ -193,26 +192,26 @@ contains
     end do
   end subroutine band_solve
   !
-  ! the same banded solve in the s-pencil, on the complex z-transforms czb (nz/2+1, nxs, ny) seen as
-  ! ph(nh, ny) with nh = (nz/2+1)*nxs: one thread per (kz, kx) pair, coalesced along kz; the real and
-  ! imaginary parts (cosine and sine modes) have the same matrix and are solved together; the
-  ! imaginary parts of kz = 0 and nz/2 are set to zero. wk is the storage of band_wk
+  ! the same banded solve in the s-pencil, on the complex modes czs (nz, nxs, ny) seen as ph(nh, ny)
+  ! with nh = nz*nxs: one thread per (kz, kx) pair, coalesced along kz; the real and imaginary parts
+  ! have the same (real) matrix and are solved together. The padding modes (kx > nx/2) are set to
+  ! zero. wk is the storage of band_wk
   subroutine band_solve_s(ph, wk, nh)
     integer,     intent(in)    :: nh
     complex(rp), intent(inout) :: ph(nh, ny)
     real(rp),    intent(inout) :: wk(nh, nbmax, ny)
     real(rp) :: r(-nbmax:nbmax), lam, br, bi, f, d, sr, si, norm
-    integer  :: l, j, m, n, c, ny_, nh_, h, xo, ix, kz
-    logical  :: zmode, imzero
-    ny_ = ny; h = nz/2 + 1; xo = xoffs; nh_ = nh
+    integer  :: l, j, m, n, c, ny_, nh_, nz_, nxh, xo, ix, kz
+    logical  :: zmode, pad
+    ny_ = ny; nz_ = nz; nxh = nx/2 + 1; xo = xoffs; nh_ = nh
     norm = 1._rp/(real(nx,rp)*real(nz,rp))
     !$acc parallel loop gang vector default(present) private(r)
     do l = 1, nh_
-      kz = mod(l-1, h) + 1
-      ix = xo + (l-1)/h + 1
-      lam    = lamx(ix) + lamz(kz)
+      kz = mod(l-1, nz_) + 1
+      ix = xo + (l-1)/nz_ + 1
+      pad    = (ix > nxh)
+      lam    = lamx(min(ix, nxh)) + lamz(kz)
       zmode  = (ix == 1 .and. kz == 1)
-      imzero = (kz == 1 .or. kz == h)
       !$acc loop seq
       do j = 1, ny_
         !$acc loop seq
@@ -222,7 +221,9 @@ contains
         r(0) = r(0) + lam
         br = real(ph(l,j), rp)*norm
         bi = aimag(ph(l,j))*norm
-        if (imzero) bi = 0._rp
+        if (pad) then
+          br = 0._rp; bi = 0._rp
+        end if
         if (zmode .and. j == ny_) then
           r(:) = 0._rp; r(0) = 1._rp; br = 0._rp; bi = 0._rp
         end if

@@ -9,8 +9,9 @@
 !   x-pencil : (nx , nyx, nzl)   nyx = ny/p1   (transpose inside comm_x)
 !   z-pencil : (nz, nxl, nyz)    nyz = ny/p2   (transpose inside comm_z; z fastest,
 !                                for contiguous z-FFTs)
-!   s-pencil : (nz, nxs, ny)     nxs = nx/p2   only with p1 = 1 ("slab" Poisson solver):
-!                                all of z AND all of y, the x-modes split over comm_z.
+!   s-pencil : (nz, nxs, ny)     complex, only with p1 = 1 ("slab" Poisson solver): all of z
+!                                AND all of y, the nhx complex x-modes (nx/2+1, padded to a
+!                                multiple of p2) split over comm_z, nxs = nhx/p2 per rank.
 !                                The y-pencil then holds all of x, so the x-FFT works on
 !                                it directly and one all-to-all each way suffices.
 !
@@ -37,14 +38,16 @@ module mod_decomp
             nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi, &
             decomp_init, decomp_finalize, halo_xz, halo_xz2, halo_xz3, &
             transpose_y_to_x, transpose_x_to_y, transpose_y_to_z, transpose_z_to_y, &
-            slab, nxs, xoffs, transpose_y_to_s, transpose_s_to_y, abort_run
+            slab, nxs, xoffs, nhx, transpose_y_to_s, transpose_s_to_y, abort_run
   integer :: myid, nproc, comm_cart, comm_x, comm_z
   integer :: p1, p2, coord(2)
   integer :: nbr_xm, nbr_xp, nbr_zm, nbr_zp
   integer :: nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi
-  ! slab Poisson solver (p1 = 1, nx divisible by p2): s-pencil (nz, nxs, ny), x-modes xoffs+1..xoffs+nxs
+  ! slab Poisson solver (p1 = 1): complex s-pencil (nz, nxs, ny), complex x-modes xoffs+1..xoffs+nxs
+  ! (mode m = 0..nx/2 has index m+1; indices nx/2+2..nhx are padding)
+  ! nhx: leading dimension of the complex x-transforms (nx/2+1, padded to a multiple of p2 for slab)
   logical :: slab = .false.
-  integer :: nxs = 0, xoffs = 0
+  integer :: nxs = 0, xoffs = 0, nhx = 0
   real(rp), allocatable, target :: hbuf_s(:), hbuf_r(:), tbuf_s(:), tbuf_r(:)
   ! NCCL
   logical :: use_nccl = .false.
@@ -121,7 +124,7 @@ contains
   !
   subroutine decomp_init(nx_, ny_, nz_, p1in, p2in)
     integer, intent(in) :: nx_, ny_, nz_, p1in, p2in
-    integer :: ierr, dims(2), nyt, nh
+    integer :: ierr, dims(2), nyt, nh, nt
     logical :: periods(2), remain(2)
     call MPI_Comm_rank(MPI_COMM_WORLD, myid, ierr)
     call MPI_Comm_size(MPI_COMM_WORLD, nproc, ierr)
@@ -155,15 +158,19 @@ contains
     call init_comm_lib()
     nxl = nx/p1; nzl = nz/p2; nyx = ny/p1; nyz = ny/p2
     ioff = coord(1)*nxl; koff = coord(2)*nzl
-    slab = (p1 == 1 .and. mod(nx, p2) == 0)
+    slab = (p1 == 1 .and. p2 <= nx/2)
+    nhx = nx/2 + 1
     if (slab) then
-      nxs = nx/p2; xoffs = coord(2)*nxs        ! the rank in comm_z is coord(2)
+      nhx = p2*((nx/2 + p2)/p2)                ! nx/2+1 rounded up to a multiple of p2 (<= nx)
+      nxs = nhx/p2; xoffs = coord(2)*nxs       ! the rank in comm_z is coord(2)
     end if
     jlo = 1-ngy; jhi = ny+ngy
     nyt = jhi-jlo+1
     ! x: ng*nyt*nzl per direction; z: both directions of up to 3 fields in one exchange (halo_xz3)
     nh  = ng*nyt*max(nzl, 6*(nxl+2*ng))
-    allocate(hbuf_s(nh), hbuf_r(nh), tbuf_s(nxl*ny*nzl), tbuf_r(nxl*ny*nzl))
+    nt  = nxl*ny*nzl
+    if (slab) nt = max(nt, 2*nhx*ny*nzl)      ! complex x-modes (real and imaginary parts)
+    allocate(hbuf_s(nh), hbuf_r(nh), tbuf_s(nt), tbuf_r(nt))
     hbuf_s = 0; hbuf_r = 0; tbuf_s = 0; tbuf_r = 0
     !$acc enter data copyin(hbuf_s, hbuf_r, tbuf_s, tbuf_r)
     ! one exchange of each kind before the time steps: NCCL (and GPU-aware MPI) set up the
@@ -728,15 +735,17 @@ contains
   end subroutine transpose_z_to_y
   !
   !---------------------------------------------------------------------
-  ! transposes y-pencil <-> s-pencil (slab Poisson solver, p1 = 1: nxl = nx;
-  ! inside comm_z).  Block r of the all-to-all is the x-range r*nxs+1..(r+1)*nxs
-  ! of the y-pencil, ordered (k, i, j) as in the s-pencil, so that the s-pencil
-  ! side is contiguous; the strided accesses are reads.
+  ! transposes y-pencil <-> s-pencil of the complex x-transforms (slab Poisson solver, p1 = 1;
+  ! inside comm_z): ay(nhx, ny, nzl) <-> as(nz, nxs, ny).  Block r of the all-to-all is the mode
+  ! range r*nxs+1..(r+1)*nxs of the y-pencil, ordered (k, i, j) as in the s-pencil, so that the
+  ! s-pencil side is contiguous; the strided accesses are reads.  The buffers hold the real and
+  ! imaginary parts of element e at 2e-1 and 2e.
   !---------------------------------------------------------------------
   subroutine transpose_y_to_s(ay, as)
-    real(rp), intent(in)  :: ay(nxl, ny, nzl)
-    real(rp), intent(out) :: as(nz, nxs, ny)
-    integer :: i, j, k, r, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
+    complex(rp), intent(in)  :: ay(nhx, ny, nzl)
+    complex(rp), intent(out) :: as(nz, nxs, ny)
+    integer :: i, j, k, r, e, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
+    complex(rp) :: a
     nxs_ = nxs; ny_ = ny; nzl_ = nzl
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
@@ -749,7 +758,7 @@ contains
       end do
       return
     end if
-    blk = nxs*ny*nzl
+    blk = nxs*ny*nzl                           ! complex elements per block (2*blk reals)
     nch = tr_pieces()
     qu = 0
 #ifdef _OPENACC
@@ -767,12 +776,16 @@ contains
         do j = ja, jb
           do ib = 0, nib-1
             do kb = 0, nkb-1
-              !$acc loop vector collapse(2) private(i, k)
+              !$acc loop vector collapse(2) private(i, k, e, a)
               do ii = 1, 8
                 do kk = 1, 32
                   i = ib*8 + ii; k = kb*32 + kk
-                  if (i <= nxs_ .and. k <= nzl_) &
-                    tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = ay(r*nxs_+i, j, k)
+                  if (i <= nxs_ .and. k <= nzl_) then
+                    a = ay(r*nxs_+i, j, k)
+                    e = r*blk + k + nzl_*((i-1) + nxs_*(j-1))
+                    tbuf_s(2*e-1) = real(a, rp)
+                    tbuf_s(2*e)   = aimag(a)
+                  end if
                 end do
               end do
             end do
@@ -780,17 +793,18 @@ contains
         end do
       end do
       if (nch == 1) then
-        call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+        call alltoall_dev(tbuf_s, tbuf_r, 2*blk, size(tbuf_s), comm_z)
       else
-        call alltoall_piece(tbuf_s, tbuf_r, size(tbuf_s), nxs_*nzl_*(ja-1), nxs_*nzl_*(jb-ja+1), blk)
+        call alltoall_piece(tbuf_s, tbuf_r, size(tbuf_s), 2*nxs_*nzl_*(ja-1), 2*nxs_*nzl_*(jb-ja+1), 2*blk)
         !$acc wait(q_comm) async(q_unp)
       end if
-      !$acc parallel loop collapse(4) default(present) async(qu)
+      !$acc parallel loop collapse(4) default(present) private(e) async(qu)
       do j = ja, jb
         do i = 1, nxs_
           do r = 0, p2-1
             do k = 1, nzl_
-              as(r*nzl_+k, i, j) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
+              e = r*blk + k + nzl_*((i-1) + nxs_*(j-1))
+              as(r*nzl_+k, i, j) = cmplx(tbuf_r(2*e-1), tbuf_r(2*e), rp)
             end do
           end do
         end do
@@ -802,9 +816,10 @@ contains
   end subroutine transpose_y_to_s
   !
   subroutine transpose_s_to_y(as, ay)
-    real(rp), intent(in)  :: as(nz, nxs, ny)
-    real(rp), intent(out) :: ay(nxl, ny, nzl)
-    integer :: i, j, k, r, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
+    complex(rp), intent(in)  :: as(nz, nxs, ny)
+    complex(rp), intent(out) :: ay(nhx, ny, nzl)
+    integer :: i, j, k, r, e, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
+    complex(rp) :: a
     nxs_ = nxs; ny_ = ny; nzl_ = nzl
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
@@ -827,20 +842,23 @@ contains
     nib = (nxs_+31)/32; nkb = (nzl_+7)/8
     do c = 1, nch
       ja = (c-1)*ny_/nch + 1; jb = c*ny_/nch
-      !$acc parallel loop collapse(4) default(present)
+      !$acc parallel loop collapse(4) default(present) private(e, a)
       do j = ja, jb
         do i = 1, nxs_
           do r = 0, p2-1
             do k = 1, nzl_
-              tbuf_s(r*blk + k + nzl_*((i-1) + nxs_*(j-1))) = as(r*nzl_+k, i, j)
+              a = as(r*nzl_+k, i, j)
+              e = r*blk + k + nzl_*((i-1) + nxs_*(j-1))
+              tbuf_s(2*e-1) = real(a, rp)
+              tbuf_s(2*e)   = aimag(a)
             end do
           end do
         end do
       end do
       if (nch == 1) then
-        call alltoall_dev(tbuf_s, tbuf_r, blk, size(tbuf_s), comm_z)
+        call alltoall_dev(tbuf_s, tbuf_r, 2*blk, size(tbuf_s), comm_z)
       else
-        call alltoall_piece(tbuf_s, tbuf_r, size(tbuf_s), nxs_*nzl_*(ja-1), nxs_*nzl_*(jb-ja+1), blk)
+        call alltoall_piece(tbuf_s, tbuf_r, size(tbuf_s), 2*nxs_*nzl_*(ja-1), 2*nxs_*nzl_*(jb-ja+1), 2*blk)
         !$acc wait(q_comm) async(q_unp)
       end if
       ! unpacking in 32 x 8 tiles of (i, k): writes contiguous in i, reads of the tile from the L1 cache
@@ -849,12 +867,14 @@ contains
         do j = ja, jb
           do kb = 0, nkb-1
             do ib = 0, nib-1
-              !$acc loop vector collapse(2) private(i, k)
+              !$acc loop vector collapse(2) private(i, k, e)
               do kk = 1, 8
                 do ii = 1, 32
                   i = ib*32 + ii; k = kb*8 + kk
-                  if (i <= nxs_ .and. k <= nzl_) &
-                    ay(r*nxs_+i, j, k) = tbuf_r(r*blk + k + nzl_*((i-1) + nxs_*(j-1)))
+                  if (i <= nxs_ .and. k <= nzl_) then
+                    e = r*blk + k + nzl_*((i-1) + nxs_*(j-1))
+                    ay(r*nxs_+i, j, k) = cmplx(tbuf_r(2*e-1), tbuf_r(2*e), rp)
+                  end if
                 end do
               end do
             end do
