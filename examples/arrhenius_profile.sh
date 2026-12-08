@@ -19,9 +19,13 @@
 #   KERNELS     regular expression of the kernels for Nsight Compute
 #   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
-#   LOOPS       loop orders to compare: &parallel items (default "kchunk=16 kchunk=32 kchunk=0";
-#               kchunk=0 means zmarch=.false.; zmarch=.true. also possible)
-#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 3: u, v, w)
+#   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
+#               "kchunk=16 kchunk=16,mom_split=.true. kchunk=0,mom_split=.true."; kchunk=0 means
+#               zmarch=.false.; zmarch=.true. also possible; mom_split=.false. unless given)
+#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 6: u, v, w,
+#               or with mom_split the two kernels of each)
+#   MOM_SPLIT   values of mom_split (&parallel) to time in section 7 (default ".false. .true."; "" = none);
+#               NSTEP_TR steps each
 #   TR_CHUNKS   values of tr_chunks (&parallel, pieces of the slab transposes) to time in section 6
 #               (default "1 2 4 8"; "" = none); NSTEP_TR steps each (default 10)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
@@ -45,9 +49,10 @@ NSTEP_TR=${NSTEP_TR:-10}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
 MAXREGS=${MAXREGS-0}
-LOOPS=${LOOPS-kchunk=16 kchunk=32 kchunk=0}
+LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_split=.true. kchunk=0,mom_split=.true.}
+MOM_SPLIT=${MOM_SPLIT-.false. .true.}
 VAR_KERNELS=${VAR_KERNELS:-mom_core}
-VAR_COUNT=${VAR_COUNT:-3}
+VAR_COUNT=${VAR_COUNT:-6}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
 
 # ---- environment as in arrhenius_job.sh (one node)
@@ -213,10 +218,12 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
   echo "(times under Nsight Compute, clocks locked to base: compare the variants with each other)"
   } >> $SUM
   for r in $MAXREGS; do for z in $LOOPS; do
-    V=$OUT/var_r${r}_${z//[.=]/}; mkdir -p $V/data; cd $V
+    V=$OUT/var_r${r}_${z//[.=,]/}; mkdir -p $V/data; cd $V
     mknml $V 1
-    # both items set, so that the one of the variant is not overridden by input.nml
-    case $z in kchunk=*) zz="parallel:zmarch=.false. parallel:$z" ;; *) zz="parallel:kchunk=0 parallel:$z" ;; esac
+    # all loop items set, so that none of the variant is taken from input.nml
+    case ,$z, in *,kchunk=*) zz="parallel:zmarch=.false." ;; *) zz="parallel:kchunk=0" ;; esac
+    case ,$z, in *,mom_split=*) ;; *) zz="$zz parallel:mom_split=.false." ;; esac
+    for it in ${z//,/ }; do zz="$zz parallel:$it"; done
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml $zz
     echo "== variant RHS_MAXREG=$r $z"
     export PROF="$NCU --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT -f -o $V/rank0"
@@ -257,6 +264,30 @@ if [ -n "$TR_CHUNKS" ]; then
   echo "(transpose, projection: s per step, average over the ranks)"
   echo "last log line of each run (must agree up to round-off):"
   for t in $TR_CHUNKS; do echo "  tr_chunks=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/tr_$t/run.log | tail -1)"; done
+  } >> $SUM
+fi
+
+# ---- 7. momentum kernels in one or two kernels per component (mom_split): timers of short runs
+if [ -n "$MOM_SPLIT" ]; then
+  {
+  echo; echo "==================== 7. momentum kernels split (mom_split, $NSTEP_TR steps each, no profiler) ===================="
+  printf '%-10s %12s %12s\n' mom_split "s/step" "rhs"
+  } >> $SUM
+  for t in $MOM_SPLIT; do
+    V=$OUT/split_${t//./}; mkdir -p $V/data; cd $V
+    mknml $V $NSTEP_TR
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:mom_split=$t
+    echo "== mom_split=$t"
+    srun --mpi=pmix env $NCCL_TASK_ENV $X > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+    rh=$(awk '$1=="rhs"{print $6}' run.log | tail -1)
+    printf '%-10s %12s %12s\n' $t "${st:-failed}" "$rh" >> $SUM
+  done
+  {
+  echo "(rhs: s per step, average over the ranks)"
+  echo "last log line of each run (must agree up to round-off):"
+  for t in $MOM_SPLIT; do echo "  mom_split=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_${t//./}/run.log | tail -1)"; done
   } >> $SUM
 fi
 

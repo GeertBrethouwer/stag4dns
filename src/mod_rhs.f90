@@ -25,13 +25,15 @@
 ! through n consecutive z points (z-neighbours reused from the caches with
 ! 150-240 registers); kchunk <= 1: zmarch = .false. one thread per grid point,
 ! zmarch = .true. each thread steps through all of z (200-240 registers).
-! The loop bodies are in mom_[uvw].inc.
+! The loop bodies are in mom_[uvw].inc = convective part mom_[uvw]_c.inc + rest mom_[uvw]_v.inc.
+! mom_split = .true. (&parallel): two kernels per component, the convective part (written into
+! ru/rv/rw) and the rest (reads it back): about half the registers each, 2 words per point more traffic.
 !-----------------------------------------------------------------------
 module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk
+  use mod_param, only: zmarch, kchunk, mom_split
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
@@ -113,7 +115,7 @@ contains
     real(rp), intent(in) :: dx, dz, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pfac
     integer  :: i, j, k, m, nxl_, nzl_, ny_
     real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, vb, lap, rn, gp, pgx, pgz
-    real(rp) :: fm3, fm1, fp1, fp3
+    real(rp) :: fm3, fm1, fp1, fp3, cnv
     logical  :: fused
     integer  :: kb, kc, nkb
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
@@ -122,9 +124,55 @@ contains
     pgx = pfac/dx; pgz = pfac/dz; fused = (mode == 1)
     !
     !=========================== u-equation (x-face i, y-centre j, z-centre k)
-    if (kchunk > 1) then
+    if (mom_split) then
+      if (kchunk > 1) then
+        !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
+        do kb = 1, nkb
+          do j = 1, ny_
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "mom_u_c.inc"
+                ru(i,j,k) = cx+cy+cz
+              end do
+            end do
+          end do
+        end do
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do kb = 1, nkb
+          do j = 1, ny_
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+                cnv = ru(i,j,k)
+#include "mom_u_v.inc"
+              end do
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
+        do k = 1, nzl_
+          do j = 1, ny_
+            do i = 1, nxl_
+#include "mom_u_c.inc"
+              ru(i,j,k) = cx+cy+cz
+            end do
+          end do
+        end do
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do k = 1, nzl_
+          do j = 1, ny_
+            do i = 1, nxl_
+              cnv = ru(i,j,k)
+#include "mom_u_v.inc"
+            end do
+          end do
+        end do
+      end if
+    else if (kchunk > 1) then
       ! each thread steps through kchunk consecutive z points
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do kb = 1, nkb
         do j = 1, ny_
           do i = 1, nxl_
@@ -136,7 +184,7 @@ contains
         end do
       end do
     else if (zmarch) then
-      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do j = 1, ny_
         do i = 1, nxl_
           !$acc loop seq
@@ -146,7 +194,7 @@ contains
         end do
       end do
     else
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do k = 1, nzl_
         do j = 1, ny_
           do i = 1, nxl_
@@ -157,9 +205,55 @@ contains
     end if
     !
     !=========================== v-equation (x-centre i, y-face j, z-centre k)
-    if (kchunk > 1) then
+    if (mom_split) then
+      if (kchunk > 1) then
+        !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
+        do kb = 1, nkb
+          do j = 1, ny_-1
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "mom_v_c.inc"
+                rv(i,j,k) = cx+cy+cz
+              end do
+            end do
+          end do
+        end do
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do kb = 1, nkb
+          do j = 1, ny_-1
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+                cnv = rv(i,j,k)
+#include "mom_v_v.inc"
+              end do
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
+        do k = 1, nzl_
+          do j = 1, ny_-1
+            do i = 1, nxl_
+#include "mom_v_c.inc"
+              rv(i,j,k) = cx+cy+cz
+            end do
+          end do
+        end do
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do k = 1, nzl_
+          do j = 1, ny_-1
+            do i = 1, nxl_
+              cnv = rv(i,j,k)
+#include "mom_v_v.inc"
+            end do
+          end do
+        end do
+      end if
+    else if (kchunk > 1) then
       ! each thread steps through kchunk consecutive z points
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do kb = 1, nkb
         do j = 1, ny_-1
           do i = 1, nxl_
@@ -171,7 +265,7 @@ contains
         end do
       end do
     else if (zmarch) then
-      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do j = 1, ny_-1
         do i = 1, nxl_
           !$acc loop seq
@@ -181,7 +275,7 @@ contains
         end do
       end do
     else
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do k = 1, nzl_
         do j = 1, ny_-1
           do i = 1, nxl_
@@ -192,9 +286,55 @@ contains
     end if
     !
     !=========================== w-equation (x-centre i, y-centre j, z-face k)
-    if (kchunk > 1) then
+    if (mom_split) then
+      if (kchunk > 1) then
+        !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
+        do kb = 1, nkb
+          do j = 1, ny_
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+#include "mom_w_c.inc"
+                rw(i,j,k) = cx+cy+cz
+              end do
+            end do
+          end do
+        end do
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do kb = 1, nkb
+          do j = 1, ny_
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+                cnv = rw(i,j,k)
+#include "mom_w_v.inc"
+              end do
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
+        do k = 1, nzl_
+          do j = 1, ny_
+            do i = 1, nxl_
+#include "mom_w_c.inc"
+              rw(i,j,k) = cx+cy+cz
+            end do
+          end do
+        end do
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do k = 1, nzl_
+          do j = 1, ny_
+            do i = 1, nxl_
+              cnv = rw(i,j,k)
+#include "mom_w_v.inc"
+            end do
+          end do
+        end do
+      end if
+    else if (kchunk > 1) then
       ! each thread steps through kchunk consecutive z points
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do kb = 1, nkb
         do j = 1, ny_
           do i = 1, nxl_
@@ -206,7 +346,7 @@ contains
         end do
       end do
     else if (zmarch) then
-      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do j = 1, ny_
         do i = 1, nxl_
           !$acc loop seq
@@ -216,7 +356,7 @@ contains
         end do
       end do
     else
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,vb,lap,rn,gp,fm3,fm1,fp1,fp3,cnv)
       do k = 1, nzl_
         do j = 1, ny_
           do i = 1, nxl_

@@ -104,6 +104,9 @@ module mod_param
   !  zmarch = .false. with 128 registers 48.2 ms, zmarch = .true. 54.1 ms)
   logical :: zmarch = .false.
   integer :: kchunk = 16
+  ! stag4dns extension: momentum kernels split into the convective part and the rest (two kernels
+  ! per component, fewer registers each; same results)
+  logical :: mom_split = .false.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
   ! (1 = in one piece, without overlap)
@@ -146,7 +149,7 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks
+                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -240,6 +243,7 @@ contains
     else if (zmarch) then
       write(*,'(a)') '  rhs kernels: each thread steps through z (zmarch = .true.)'
     end if
+    if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'
