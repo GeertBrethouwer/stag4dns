@@ -107,6 +107,9 @@ module mod_param
   ! stag4dns extension: momentum kernels split into the convective part and the rest (two kernels
   ! per component, fewer registers each; same results)
   logical :: mom_split = .false.
+  ! stag4dns extension (test): convective term of the u-equation by a CUDA Fortran kernel with
+  ! shared-memory tiling (mod_cuf.F90; only in a GPU build with make ... CUF=1), the rest as with mom_split
+  logical :: mom_cuf = .false.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
   ! (1 = in one piece, without overlap)
@@ -149,7 +152,7 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split
+                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split, mom_cuf
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -183,6 +186,12 @@ contains
       call abort_input("sbc_bot and sbc_top must be 'D' or 'N'")
     if (ls_nmin < 1 .or. ls_nmax < ls_nmin) call abort_input('&init: 1 <= ls_nmin <= ls_nmax required')
     if (len_trim(samples_dir) == 0) samples_dir = trim(data_dir)//'/samples'
+#ifndef _CUF
+    if (mom_cuf) then
+      if (myid == 0) write(*,'(a)') 'NOTE: mom_cuf = .true. needs a GPU build with CUF=1 (make ... CUF=1); ignored'
+      mom_cuf = .false.
+    end if
+#endif
     if (rk_stages == 4) then
       rk_gam = rk4_gam; rk_zet = rk4_zet
     else
@@ -244,6 +253,7 @@ contains
       write(*,'(a)') '  rhs kernels: each thread steps through z (zmarch = .true.)'
     end if
     if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
+    if (mom_cuf) write(*,'(a)') '  u-equation: convective part by the CUDA Fortran kernel of mod_cuf (mom_cuf)'
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

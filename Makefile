@@ -56,6 +56,11 @@ ifeq ($(strip $(GPU)),1)
   endif
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
+  # CUF=1: CUDA Fortran test kernel of mod_cuf.F90 (switch mom_cuf in &parallel)
+  ifeq ($(strip $(CUF)),1)
+    DEFINES += -D_CUF
+    CUFSRC  := src/mod_cuf.F90
+  endif
   ifeq ($(strip $(NCCL)),1)
     DEFINES += -D_NCCL
     COBJ    += $(BUILDDIR)/s4_nccl.o
@@ -91,7 +96,7 @@ else
 endif
 
 SRC = src/mod_types.f90 src/mod_timer.f90 src/mod_param.f90 src/mod_decomp.F90 src/mod_grid.f90 \
-      src/mod_fft.F90 src/mod_poisson.f90 src/mod_rhs.f90 src/mod_implicit.f90 src/mod_scalar.f90 \
+      src/mod_fft.F90 src/mod_poisson.f90 $(CUFSRC) src/mod_rhs.f90 src/mod_implicit.f90 src/mod_scalar.f90 \
       src/mod_diag.f90 src/mod_stats.f90 src/mod_io.f90
 OBJ := $(patsubst src/%,$(BUILDDIR)/%,$(SRC:.f90=.o))
 OBJ := $(OBJ:.F90=.o)
@@ -129,7 +134,8 @@ $(BUILDDIR)/mod_decomp.o:   $(BUILDDIR)/mod_types.o $(BUILDDIR)/mod_param.o $(BU
 $(BUILDDIR)/mod_grid.o:     $(BUILDDIR)/mod_param.o $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_fft.o:      $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_poisson.o:  $(BUILDDIR)/mod_fft.o $(BUILDDIR)/mod_grid.o $(BUILDDIR)/mod_timer.o
-$(BUILDDIR)/mod_rhs.o:      $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/mom_u.inc src/mom_v.inc src/mom_w.inc \
+$(BUILDDIR)/mod_cuf.o:      $(BUILDDIR)/mod_types.o
+$(BUILDDIR)/mod_rhs.o:      $(patsubst src/%.F90,$(BUILDDIR)/%.o,$(CUFSRC)) $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/mom_u.inc src/mom_v.inc src/mom_w.inc \
                              src/mom_u_c.inc src/mom_v_c.inc src/mom_w_c.inc src/mom_u_v.inc src/mom_v_v.inc src/mom_w_v.inc
 $(BUILDDIR)/mod_implicit.o: $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_scalar.o:   $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/scal_rhs.inc

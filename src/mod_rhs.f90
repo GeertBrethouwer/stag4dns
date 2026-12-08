@@ -33,10 +33,14 @@ module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk, mom_split
+  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf
+#ifdef _CUF
+  use mod_cuf, only: conv_u_cuf
+#endif
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
+  logical :: cuf_checked = .false.   ! mom_cuf: result of the CUDA kernel compared once with the OpenACC one
 contains
   !
   subroutine update_bcs(u, v, w, uwb, uwt)
@@ -124,8 +128,17 @@ contains
     pgx = pfac/dx; pgz = pfac/dz; fused = (mode == 1)
     !
     !=========================== u-equation (x-face i, y-centre j, z-centre k)
-    if (mom_split) then
-      if (kchunk > 1) then
+    if (mom_split .or. mom_cuf) then
+      ! convective part into ru
+      if (mom_cuf) then
+#ifdef _CUF
+        ! CUDA Fortran kernel with shared-memory tiling (mod_cuf; test)
+        !$acc host_data use_device(u, v, w, ru, hc)
+        call conv_u_cuf(u, v, w, ru, hc, nxl_, ny_, nzl_, jlo, jhi, kchunk, idx, idz)
+        !$acc end host_data
+        if (.not. cuf_checked) call check_cuf(u, v, w, ru, hc, idx, idz)
+#endif
+      else if (kchunk > 1) then
         !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
         do kb = 1, nkb
           do j = 1, ny_
@@ -134,18 +147,6 @@ contains
               do k = (kb-1)*kc+1, min(kb*kc, nzl_)
 #include "mom_u_c.inc"
                 ru(i,j,k) = cx+cy+cz
-              end do
-            end do
-          end do
-        end do
-        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
-        do kb = 1, nkb
-          do j = 1, ny_
-            do i = 1, nxl_
-              !$acc loop seq
-              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
-                cnv = ru(i,j,k)
-#include "mom_u_v.inc"
               end do
             end do
           end do
@@ -160,6 +161,22 @@ contains
             end do
           end do
         end do
+      end if
+      ! the rest
+      if (kchunk > 1) then
+        !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
+        do kb = 1, nkb
+          do j = 1, ny_
+            do i = 1, nxl_
+              !$acc loop seq
+              do k = (kb-1)*kc+1, min(kb*kc, nzl_)
+                cnv = ru(i,j,k)
+#include "mom_u_v.inc"
+              end do
+            end do
+          end do
+        end do
+      else
         !$acc parallel loop gang vector collapse(3) default(present) private(vl,vb,lap,rn,gp,cnv)
         do k = 1, nzl_
           do j = 1, ny_
@@ -366,6 +383,31 @@ contains
       end do
     end if
   end subroutine mom_core
+  !
+  ! mom_cuf: first call, the convective term of the u-equation of the CUDA kernel (in ru) against that of
+  ! the OpenACC code (mom_u_c.inc); max |difference| / max |conv| of rank 0 to standard output
+  subroutine check_cuf(u, v, w, ru, hc, idx, idz)
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, ru
+    real(rp), intent(in) :: hc(jlo:jhi), idx, idz
+    integer  :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: cx, cy, cz, fm3, fm1, fp1, fp3, dmax, cmax
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    cuf_checked = .true.
+    dmax = 0; cmax = 0
+    !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3) &
+    !$acc   reduction(max:dmax,cmax)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+#include "mom_u_c.inc"
+          dmax = max(dmax, abs(ru(i,j,k) - (cx+cy+cz)))
+          cmax = max(cmax, abs(cx+cy+cz))
+        end do
+      end do
+    end do
+    if (myid == 0) write(*,'(a,es10.3,a,es10.3)') ' mom_cuf check (rank 0): max |conv_u CUDA - OpenACC| =', &
+      dmax, ', max |conv_u| =', cmax
+  end subroutine check_cuf
   !
   ! Boussinesq buoyancy of one scalar: (ru,rv,rw) += f*s, f = -ri*gvec, with s interpolated
   ! (4th order) from the cell centres to the u, v, w points (y ghosts of s must be valid)

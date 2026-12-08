@@ -20,12 +20,17 @@
 #   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
 #   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
-#               "kchunk=16 kchunk=16,mom_split=.true. kchunk=0,mom_split=.true."; kchunk=0 means
-#               zmarch=.false.; zmarch=.true. also possible; mom_split=.false. unless given)
-#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default mom_core, 6: u, v, w,
+#               "kchunk=16 kchunk=16,mom_split=.true. kchunk=16,mom_cuf=.true."; kchunk=0 means
+#               zmarch=.false.; zmarch=.true. also possible; mom_split/mom_cuf=.false. unless given;
+#               items with mom_cuf run with the CUF=1 build, see CUF)
+#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default 'mom_core|conv_u', 6: u, v, w,
 #               or with mom_split the two kernels of each)
 #   MOM_SPLIT   values of mom_split (&parallel) to time in section 7 (default ".false. .true."; "" = none);
-#               NSTEP_TR steps each
+#               NSTEP_TR steps each; with CUF also mom_cuf=.true.
+#   CUF         1 (default): also build with make ... CUF=1 (CUDA Fortran kernel of the convective term of
+#               the u-equation, mod_cuf.F90, switch mom_cuf); if that build fails, its variants are skipped
+#   NCCL_TUNE   NCCL settings to time in section 8 (environment of the ranks; items of several variables
+#               joined by commas, "default" = none; "" = no section 8), NSTEP_TR steps each
 #   TR_CHUNKS   values of tr_chunks (&parallel, pieces of the slab transposes) to time in section 6
 #               (default "1 2 4 8"; "" = none); NSTEP_TR steps each (default 10)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
@@ -49,9 +54,11 @@ NSTEP_TR=${NSTEP_TR:-10}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
 MAXREGS=${MAXREGS-0}
-LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_split=.true. kchunk=0,mom_split=.true.}
+LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_split=.true. kchunk=16,mom_cuf=.true.}
 MOM_SPLIT=${MOM_SPLIT-.false. .true.}
-VAR_KERNELS=${VAR_KERNELS:-mom_core}
+CUF=${CUF:-1}
+NCCL_TUNE=${NCCL_TUNE-default NCCL_P2P_NVL_CHUNKSIZE=1048576 NCCL_P2P_NVL_CHUNKSIZE=2097152 NCCL_MIN_P2P_NCHANNELS=8 NCCL_MIN_P2P_NCHANNELS=16 NCCL_MIN_P2P_NCHANNELS=16,NCCL_P2P_NVL_CHUNKSIZE=1048576}
+VAR_KERNELS=${VAR_KERNELS:-mom_core|conv_u}
 VAR_COUNT=${VAR_COUNT:-6}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
 
@@ -73,9 +80,20 @@ exec > >(tee -a $OUT/job.log) 2>&1
 #      the default (configs/arrhenius.mk) last, so that the build in $S4 is the normal one afterwards. The
 #      GPU kernel information of the compiler (-Minfo=accel) of the default build goes to minfo.txt.
 mkdir -p $OUT/bin
+# CUDA Fortran test build (CUF=1) first; a failure only drops the mom_cuf variants
+XC=; CUFMSG="CUF build: not requested (CUF=$CUF)"
+if [ "$CUF" = 1 ]; then
+  touch $S4/src/mod_rhs.f90 $S4/src/mod_param.f90
+  if (cd $S4 && make -j 1 CONFIG=configs/arrhenius.mk CUF=1) > $OUT/build_cuf.log 2>&1; then
+    cp $S4/stag4dns $OUT/bin/stag4dns_cuf; XC=$OUT/bin/stag4dns_cuf; CUFMSG="CUF build: ok"
+  else
+    CUFMSG="CUF build FAILED (mom_cuf variants skipped), $OUT/build_cuf.log:"$'\n'"$(grep -iE -B2 -A3 'error|severe' $OUT/build_cuf.log | head -40)"
+  fi
+  echo "$CUFMSG"
+fi
 for r in $MAXREGS default; do
   # (serial make: the compiler messages of different files must not be interleaved)
-  touch $S4/src/mod_rhs.f90 $S4/src/mod_implicit.f90 $S4/src/mod_poisson.f90 $S4/src/stag4dns.f90
+  touch $S4/src/mod_rhs.f90 $S4/src/mod_implicit.f90 $S4/src/mod_poisson.f90 $S4/src/stag4dns.f90 $S4/src/mod_param.f90
   MK="make -j 1 CONFIG=configs/arrhenius.mk"; [ $r = default ] || MK="$MK RHS_MAXREG=$r"
   if ! (cd $S4 && $MK) > $OUT/build_r$r.log 2>&1; then
     echo "building stag4dns ($MK) FAILED ($OUT/build_r$r.log):"; tail -30 $OUT/build_r$r.log; exit 1
@@ -126,6 +144,8 @@ echo "stag4dns profile, job ${SLURM_JOB_ID:-}, $(date), node $(hostname)"
 echo "stag4dns $(cd $S4 && git log -1 --format='%h %s' 2>/dev/null)"
 echo "run directory $RUN"
 nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,clocks.max.mem --format=csv,noheader | head -1
+echo "$CUFMSG"
+[ -n "$XC" ] && grep -E 'conv_u_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
 } > $SUM
 
 # ---- 1. Nsight Systems: NSTEP_NSYS steps, kernel time summary of rank 0
@@ -223,14 +243,21 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
     # all loop items set, so that none of the variant is taken from input.nml
     case ,$z, in *,kchunk=*) zz="parallel:zmarch=.false." ;; *) zz="parallel:kchunk=0" ;; esac
     case ,$z, in *,mom_split=*) ;; *) zz="$zz parallel:mom_split=.false." ;; esac
+    case ,$z, in *,mom_cuf=*) ;; *) zz="$zz parallel:mom_cuf=.false." ;; esac
+    B=$OUT/bin/stag4dns_r$r
+    case ,$z, in *,mom_cuf=.true.,*)
+      [ -n "$XC" ] || { echo "== variant $z skipped (no CUF build)"; continue; }
+      B=$XC ;;
+    esac
     for it in ${z//,/ }; do zz="$zz parallel:$it"; done
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml $zz
     echo "== variant RHS_MAXREG=$r $z"
     export PROF="$NCU --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT -f -o $V/rank0"
-    srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $OUT/bin/stag4dns_r$r > run.log 2>&1
+    srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $B > run.log 2>&1
     echo "  exit code $?; $V/run.log"
     {
-    echo; echo "---- RHS_MAXREG=$r (0: no limit), $z"
+    echo; echo "---- RHS_MAXREG=$r (0: no limit), $z $([ $B = "$XC" ] && echo '(CUF=1 build, default register limit)')"
+    grep 'mom_cuf' run.log
     echo "compiled with: $(grep -o '\-gpu=[^ ]*' $OUT/build_r$r.log 2>/dev/null | sort -u | tr '\n' ' ')"
     if [ -f rank0.ncu-rep ]; then
       $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
@@ -284,10 +311,53 @@ if [ -n "$MOM_SPLIT" ]; then
     rh=$(awk '$1=="rhs"{print $6}' run.log | tail -1)
     printf '%-10s %12s %12s\n' $t "${st:-failed}" "$rh" >> $SUM
   done
+  if [ -n "$XC" ]; then
+    # CUDA Fortran convective kernel of the u-equation (CUF=1 build)
+    V=$OUT/split_cuf; mkdir -p $V/data; cd $V
+    mknml $V $NSTEP_TR
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:mom_split=.false. parallel:mom_cuf=.true.
+    echo "== mom_cuf=.true."
+    srun --mpi=pmix env $NCCL_TASK_ENV $XC > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+    rh=$(awk '$1=="rhs"{print $6}' run.log | tail -1)
+    printf '%-10s %12s %12s\n' mom_cuf "${st:-failed}" "$rh" >> $SUM
+  fi
   {
-  echo "(rhs: s per step, average over the ranks)"
+  echo "(rhs: s per step, average over the ranks; mom_cuf: CUF=1 build, mom_split=.false.)"
   echo "last log line of each run (must agree up to round-off):"
   for t in $MOM_SPLIT; do echo "  mom_split=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_${t//./}/run.log | tail -1)"; done
+  if [ -n "$XC" ]; then
+    echo "  mom_cuf:        $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_cuf/run.log | tail -1)"
+    grep -E 'mom_cuf|conv_u_cuf' $OUT/split_cuf/run.log | sed 's/^/  /'
+  fi
+  } >> $SUM
+fi
+
+# ---- 8. NCCL settings (environment only): timers of short runs, default build
+if [ -n "$NCCL_TUNE" ]; then
+  {
+  echo; echo "==================== 8. NCCL settings ($NSTEP_TR steps each, no profiler) ===================="
+  printf '%-58s %9s %11s %11s %11s\n' setting "s/step" "transpose" "halo_xz" "projection"
+  } >> $SUM
+  n=0
+  for t in $NCCL_TUNE; do
+    n=$((n+1)); V=$OUT/nccl_$n; mkdir -p $V/data; cd $V
+    mknml $V $NSTEP_TR
+    E=; [ $t = default ] || E=${t//,/ }
+    echo "== NCCL: $t"
+    srun --mpi=pmix env $NCCL_TASK_ENV $E $X > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+    tr=$(awk '$1=="poisson:transpose"{print $6}' run.log | tail -1)
+    hx=$(awk '$1=="bc:halo_xz"{print $6}' run.log | tail -1)
+    pr=$(awk '$1=="projection"{print $6}' run.log | tail -1)
+    printf '%-58s %9s %11s %11s %11s\n' $t "${st:-failed}" "$tr" "$hx" "$pr" >> $SUM
+  done
+  {
+  echo "(transpose, halo_xz, projection: s per step, average over the ranks)"
+  echo "last log line of each run (must agree up to round-off):"
+  n=0; for t in $NCCL_TUNE; do n=$((n+1)); echo "  $t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/nccl_$n/run.log | tail -1)"; done
   } >> $SUM
 fi
 
