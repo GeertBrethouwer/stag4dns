@@ -13,14 +13,14 @@
 !   CPU build : FFTW3 r2r plans
 !   GPU build : cuFFT D2Z/Z2D (-D_GPU) + device pack/unpack kernels
 ! The slab Poisson solver uses complex transforms instead (no half-complex layout):
-!   fft_x_fwd_c/fft_x_bwd_c : D2Z/Z2D in x between the y-pencil and cxb(nhx, ny, nzl)
+!   fft_x_fwd_c/fft_x_bwd_c : D2Z/Z2D in x between the y-pencil and cxb(nx/2+1, ny, nzl)
 !   fft_s_fwd/fft_s_bwd     : in-place Z2Z in z of the complex s-pencil czs(nz, nxs, ny)
 ! Transforms are unnormalised (normalisation done in the Poisson solver).
 !-----------------------------------------------------------------------
 module mod_fft
   use, intrinsic :: iso_c_binding
   use mod_types
-  use mod_decomp, only: nx, ny, nz, nxl, nyx, nyz, nzl, nhx, nxs, slab
+  use mod_decomp, only: nx, ny, nz, nxl, nyx, nyz, nzl, nxs, slab
 #ifdef _GPU
   use cufft
   use openacc
@@ -29,8 +29,7 @@ module mod_fft
   private
   public :: fft_init, fft_finalize, fft_x_fwd, fft_x_bwd, fft_z_fwd, fft_z_bwd, &
             fft_x_fwd_c, fft_x_bwd_c, fft_s_fwd, fft_s_bwd, cxb, czs
-  ! complex x-transforms: cxb(m+1, j, k) = c_m, m = 0..nx/2, of the x-line (j, k) (rows padded to nhx;
-  ! the padding is zero on the forward side and ignored on the backward side)
+  ! complex x-transforms: cxb(m+1, j, k) = c_m, m = 0..nx/2, of the x-line (j, k)
   ! complex s-pencil (slab Poisson solver): czs(kz+1, i, j), kz = 0..nz-1, of the x-mode xoffs+i
   complex(rp), allocatable :: cxb(:,:,:), czs(:,:,:)
 #ifdef _GPU
@@ -50,9 +49,10 @@ contains
     call alloc_c()
     allocate(czb(nz/2+1, nxl, nyz))
     !$acc enter data create(czb)
-    ! x: contiguous transforms, batch = nyx*nzl (complex rows of length nhx)
-    istat = cufftPlanMany(pxf, 1, [nx], [nx], 1, nx, [nhx], 1, nhx, CUFFT_D2Z, nyx*nzl)
-    istat = istat + cufftPlanMany(pxb, 1, [nx], [nhx], 1, nhx, [nx], 1, nx, CUFFT_Z2D, nyx*nzl)
+    ! x: contiguous transforms, batch = nyx*nzl (complex rows of length nx/2+1: with padded rows cuFFT
+    ! chose slower kernels, 1.9 instead of 1.2 ms)
+    istat = cufftPlanMany(pxf, 1, [nx], [nx], 1, nx, [nx/2+1], 1, nx/2+1, CUFFT_D2Z, nyx*nzl)
+    istat = istat + cufftPlanMany(pxb, 1, [nx], [nx/2+1], 1, nx/2+1, [nx], 1, nx, CUFFT_Z2D, nyx*nzl)
     ! z: contiguous transforms (z fastest), batch = nxl*nyz
     nb = nxl*nyz
     istat = istat + cufftPlanMany(pzf, 1, [nz], [nz], 1, nz, [nz/2+1], 1, nz/2+1, CUFFT_D2Z, nb)
@@ -79,9 +79,9 @@ contains
     pzf = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], 1, nz, pz, [nz], 1, nz, [FFTW_R2HC], FFTW_ESTIMATE)
     pzb = fftw_plan_many_r2r(1, [nz], nxl*nyz, pz, [nz], 1, nz, pz, [nz], 1, nz, [FFTW_HC2R], FFTW_ESTIMATE)
     if (slab) then
-      pxfc = fftw_plan_many_dft_r2c(1, [nx], nyx*nzl, px, [nx], 1, nx, cxb, [nhx], 1, nhx, &
+      pxfc = fftw_plan_many_dft_r2c(1, [nx], nyx*nzl, px, [nx], 1, nx, cxb, [nx/2+1], 1, nx/2+1, &
                                     ior(FFTW_ESTIMATE, FFTW_UNALIGNED))
-      pxbc = fftw_plan_many_dft_c2r(1, [nx], nyx*nzl, cxb, [nhx], 1, nhx, px, [nx], 1, nx, &
+      pxbc = fftw_plan_many_dft_c2r(1, [nx], nyx*nzl, cxb, [nx/2+1], 1, nx/2+1, px, [nx], 1, nx, &
                                     ior(FFTW_ESTIMATE, FFTW_UNALIGNED))
       psf = fftw_plan_many_dft(1, [nz], nxs*ny, czs, [nz], 1, nz, czs, [nz], 1, nz, FFTW_FORWARD, FFTW_ESTIMATE)
       psb = fftw_plan_many_dft(1, [nz], nxs*ny, czs, [nz], 1, nz, czs, [nz], 1, nz, FFTW_BACKWARD, FFTW_ESTIMATE)
@@ -89,12 +89,12 @@ contains
 #endif
   end subroutine fft_init
   !
-  ! cxb (both builds) and czs (slab), zero (also the padding of the cxb rows)
+  ! cxb (both builds) and czs (slab), zero
   subroutine alloc_c()
     if (slab) then
-      allocate(cxb(nhx, nyx, nzl), czs(nz, nxs, ny))
+      allocate(cxb(nx/2+1, nyx, nzl), czs(nz, nxs, ny))
     else
-      allocate(cxb(nhx, nyx, nzl), czs(1, 1, 1))
+      allocate(cxb(nx/2+1, nyx, nzl), czs(1, 1, 1))
     end if
     cxb = 0; czs = 0
     !$acc enter data copyin(cxb, czs)

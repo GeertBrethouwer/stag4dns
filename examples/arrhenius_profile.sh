@@ -186,6 +186,10 @@ if [ -n "$NCU" ]; then
     $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
     python3 $S4/tools/ncu_summary.py metrics.csv $NPTS || { echo "(summary failed)"; head -5 metrics.err; }
     $NCU -i rank0.ncu-rep --page details > $OUT/ncu_details.txt 2>&1
+    # stall reasons and instruction/load counts of the momentum kernels (first launch of each)
+    $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
+    echo; echo "---- momentum kernels: warp stall reasons, instructions and loads per point (tools/ncu_stalls.py)"
+    python3 $S4/tools/ncu_stalls.py raw_all.csv "${STALL_KERNELS:-mom_core}" $NPTS || { echo "(failed)"; head -3 raw_all.err; }
     echo; echo "---- per kernel: launch, occupancy and speed-of-light sections (all: $OUT/ncu_details.txt)"
     grep -E '^  [A-Za-z_].*\(|Section: (GPU Speed Of Light|Launch Statistics|Occupancy)|Duration|DRAM Throughput|Memory Throughput|Compute \(SM\) Throughput|Registers Per Thread|Block Size|Achieved Occupancy|Theoretical Occupancy|Block Limit Registers|Shared Memory Configuration Size|L1/TEX Hit Rate|L2 Hit Rate|  (OPT|WRN) ' \
       $OUT/ncu_details.txt | cut -c1-160 | head -400

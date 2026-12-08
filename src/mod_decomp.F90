@@ -44,8 +44,10 @@ module mod_decomp
   integer :: nbr_xm, nbr_xp, nbr_zm, nbr_zp
   integer :: nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi
   ! slab Poisson solver (p1 = 1): complex s-pencil (nz, nxs, ny), complex x-modes xoffs+1..xoffs+nxs
-  ! (mode m = 0..nx/2 has index m+1; indices nx/2+2..nhx are padding)
-  ! nhx: leading dimension of the complex x-transforms (nx/2+1, padded to a multiple of p2 for slab)
+  ! (mode m = 0..nx/2 has index m+1; indices nx/2+2..nhx are padding, zero in the s-pencil and
+  ! not stored in the y-pencil, whose rows keep the length nx/2+1: cuFFT then uses its faster
+  ! x-transform kernels)
+  ! nhx: number of complex x-modes, nx/2+1 padded to a multiple of p2 (slab)
   logical :: slab = .false.
   integer :: nxs = 0, xoffs = 0, nhx = 0
   real(rp), allocatable, target :: hbuf_s(:), hbuf_r(:), tbuf_s(:), tbuf_r(:)
@@ -736,23 +738,27 @@ contains
   !
   !---------------------------------------------------------------------
   ! transposes y-pencil <-> s-pencil of the complex x-transforms (slab Poisson solver, p1 = 1;
-  ! inside comm_z): ay(nhx, ny, nzl) <-> as(nz, nxs, ny).  Block r of the all-to-all is the mode
+  ! inside comm_z): ay(nx/2+1, ny, nzl) <-> as(nz, nxs, ny) (modes beyond nx/2+1: zero / dropped).  Block r of the all-to-all is the mode
   ! range r*nxs+1..(r+1)*nxs of the y-pencil, ordered (k, i, j) as in the s-pencil, so that the
   ! s-pencil side is contiguous; the strided accesses are reads.  The buffers hold the real and
   ! imaginary parts of element e at 2e-1 and 2e.
   !---------------------------------------------------------------------
   subroutine transpose_y_to_s(ay, as)
-    complex(rp), intent(in)  :: ay(nhx, ny, nzl)
+    complex(rp), intent(in)  :: ay(nx/2+1, ny, nzl)
     complex(rp), intent(out) :: as(nz, nxs, ny)
-    integer :: i, j, k, r, e, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
+    integer :: i, j, k, r, e, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu, nxh
     complex(rp) :: a
-    nxs_ = nxs; ny_ = ny; nzl_ = nzl
+    nxs_ = nxs; ny_ = ny; nzl_ = nzl; nxh = nx/2 + 1
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
       do j = 1, ny_
         do i = 1, nxs_
           do k = 1, nzl_
-            as(k, i, j) = ay(i, j, k)
+            if (i <= nxh) then
+              as(k, i, j) = ay(i, j, k)
+            else
+              as(k, i, j) = (0._rp, 0._rp)
+            end if
           end do
         end do
       end do
@@ -781,7 +787,8 @@ contains
                 do kk = 1, 32
                   i = ib*8 + ii; k = kb*32 + kk
                   if (i <= nxs_ .and. k <= nzl_) then
-                    a = ay(r*nxs_+i, j, k)
+                    a = (0._rp, 0._rp)
+                    if (r*nxs_+i <= nxh) a = ay(r*nxs_+i, j, k)
                     e = r*blk + k + nzl_*((i-1) + nxs_*(j-1))
                     tbuf_s(2*e-1) = real(a, rp)
                     tbuf_s(2*e)   = aimag(a)
@@ -817,16 +824,16 @@ contains
   !
   subroutine transpose_s_to_y(as, ay)
     complex(rp), intent(in)  :: as(nz, nxs, ny)
-    complex(rp), intent(out) :: ay(nhx, ny, nzl)
-    integer :: i, j, k, r, e, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu
+    complex(rp), intent(out) :: ay(nx/2+1, ny, nzl)
+    integer :: i, j, k, r, e, blk, nxs_, ny_, nzl_, c, nch, ja, jb, ib, kb, ii, kk, nib, nkb, qu, nxh
     complex(rp) :: a
-    nxs_ = nxs; ny_ = ny; nzl_ = nzl
+    nxs_ = nxs; ny_ = ny; nzl_ = nzl; nxh = nx/2 + 1
     if (p2 == 1) then
       !$acc parallel loop collapse(3) default(present)
       do k = 1, nzl_
         do j = 1, ny_
           do i = 1, nxs_
-            ay(i, j, k) = as(k, i, j)
+            if (i <= nxh) ay(i, j, k) = as(k, i, j)
           end do
         end do
       end do
@@ -871,7 +878,7 @@ contains
               do kk = 1, 8
                 do ii = 1, 32
                   i = ib*32 + ii; k = kb*8 + kk
-                  if (i <= nxs_ .and. k <= nzl_) then
+                  if (i <= nxs_ .and. k <= nzl_ .and. r*nxs_+i <= nxh) then
                     e = r*blk + k + nzl_*((i-1) + nxs_*(j-1))
                     ay(r*nxs_+i, j, k) = cmplx(tbuf_r(2*e-1), tbuf_r(2*e), rp)
                   end if

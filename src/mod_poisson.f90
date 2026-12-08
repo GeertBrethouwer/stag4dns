@@ -50,6 +50,9 @@ contains
     end do
     !$acc enter data copyin(px, pz, band_wk, lamx, lamz)
     call fft_init(px, pz)
+    ! one solve (of zeros) before the time steps: CUDA loads the kernels of the slab path (FFTs,
+    ! pipelined transposes) at their first launch (~40 ms), which otherwise falls into the first step
+    if (slab) call poisson_solve(px)
     if (myid == 0) then
       if (slab) then
         write(*,'(a)') '  Poisson solver: slab (x-FFT in the y-pencil, 2 all-to-alls per solve)'
