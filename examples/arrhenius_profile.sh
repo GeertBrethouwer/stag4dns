@@ -30,7 +30,9 @@
 #   CUF         1 (default): also build with make ... CUF=1 (CUDA Fortran kernel of the convective term of
 #               the u-equation, mod_cuf.F90, switch mom_cuf); if that build fails, its variants are skipped
 #   NCCL_TUNE   NCCL settings to time in section 8 (environment of the ranks; items of several variables
-#               joined by commas, "default" = none; "" = no section 8), NSTEP_TR steps each
+#               joined by commas, "default" = none), NSTEP_TR steps each; default "" = no section 8
+#               (profile of 8 Dec 2026: P2P chunk size and channel numbers make no difference), e.g.
+#               NCCL_TUNE="default NCCL_P2P_NVL_CHUNKSIZE=1048576 NCCL_MIN_P2P_NCHANNELS=16"
 #   TR_CHUNKS   values of tr_chunks (&parallel, pieces of the slab transposes) to time in section 6
 #               (default "1 2 4 8"; "" = none); NSTEP_TR steps each (default 10)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
@@ -57,7 +59,7 @@ MAXREGS=${MAXREGS-0}
 LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_split=.true. kchunk=16,mom_cuf=.true.}
 MOM_SPLIT=${MOM_SPLIT-.false. .true.}
 CUF=${CUF:-1}
-NCCL_TUNE=${NCCL_TUNE-default NCCL_P2P_NVL_CHUNKSIZE=1048576 NCCL_P2P_NVL_CHUNKSIZE=2097152 NCCL_MIN_P2P_NCHANNELS=8 NCCL_MIN_P2P_NCHANNELS=16 NCCL_MIN_P2P_NCHANNELS=16,NCCL_P2P_NVL_CHUNKSIZE=1048576}
+NCCL_TUNE=${NCCL_TUNE-}
 VAR_KERNELS=${VAR_KERNELS:-mom_core|conv_u}
 VAR_COUNT=${VAR_COUNT:-6}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
@@ -252,7 +254,12 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
     for it in ${z//,/ }; do zz="$zz parallel:$it"; done
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml $zz
     echo "== variant RHS_MAXREG=$r $z"
-    export PROF="$NCU --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT -f -o $V/rank0"
+    # CUDA Fortran variant: also the full section set, for its stall reasons
+    if [ $B = "$XC" ]; then
+      export PROF="$NCU --set full --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT --import-source no -f -o $V/rank0"
+    else
+      export PROF="$NCU --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT -f -o $V/rank0"
+    fi
     srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $B > run.log 2>&1
     echo "  exit code $?; $V/run.log"
     {
@@ -262,6 +269,12 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
     if [ -f rank0.ncu-rep ]; then
       $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
       python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
+      if [ $B = "$XC" ]; then
+        $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
+        python3 $S4/tools/ncu_stalls.py raw_all.csv conv_u $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
+        $NCU -i rank0.ncu-rep --page details 2>&1 | grep -A200 'conv_u_kernel' | \
+          grep -E 'Registers Per Thread|Shared Memory Per Block|Static Shared|Achieved Occupancy|Theoretical Occupancy|Block Limit (Registers|Shared Mem)' | head -8
+      fi
     else
       echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
     fi
