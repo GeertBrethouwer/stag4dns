@@ -174,15 +174,18 @@ program stag4dns
       ! scalars: advanced with the velocity of the same substage (before it is updated)
       if (nscal > 0) call tic('scalars')
       do n = 1, nscal
-        call scalar_rhs(u, v, w, sc(:,:,:,n), rs(:,:,:,n), hc, lys(:,:,n), lysbc(:,:,n), dx, dz, diff(n), &
-                        ssrc_const(n), ssrc_u(n)/ubulk, sval_bot(n), sval_top(n), &
-                        merge(0._rp, 1._rp, scal_theta(n) > 0._rp))
         if (scal_theta(n) > 0._rp) then
+          ! right-hand side and explicit part of the theta substage in one kernel (new value into rs),
+          ! then the implicit y-solve from rs into sc
           ctot = beta*dtc*diff(n)
-          call theta_rhs_s(sc(:,:,:,n), rs(:,:,:,n), rso(:,:,:,n), lys(:,:,n), lysbc(:,:,n), rk_gam(s)*dtc, &
-                           rk_zet(s)*dtc, (1._rp-scal_theta(n))*ctot, ctot, sval_bot(n), sval_top(n))
-          call helmholtz_y(sc(:,:,:,n), lys(:,:,n), 1, ny, 1, ny, scal_theta(n)*ctot)
+          call scalar_rhs(1, u, v, w, sc(:,:,:,n), rs(:,:,:,n), rso(:,:,:,n), hc, lys(:,:,n), lysbc(:,:,n), &
+                          dx, dz, diff(n), ssrc_const(n), ssrc_u(n)/ubulk, sval_bot(n), sval_top(n), 0._rp, &
+                          rk_gam(s)*dtc, rk_zet(s)*dtc, (1._rp-scal_theta(n))*ctot, ctot)
+          call helmholtz_oop(rs(:,:,:,n), sc(:,:,:,n), lys(:,:,n), 1, ny, 1, ny, scal_theta(n)*ctot)
         else
+          call scalar_rhs(0, u, v, w, sc(:,:,:,n), rs(:,:,:,n), rs(:,:,:,n), hc, lys(:,:,n), lysbc(:,:,n), &
+                          dx, dz, diff(n), ssrc_const(n), ssrc_u(n)/ubulk, sval_bot(n), sval_top(n), 1._rp, &
+                          0._rp, 0._rp, 0._rp, 0._rp)
           call rk_update_s(n, rk_gam(s), rk_zet(s))
         end if
         call update_bcs_s(sc(:,:,:,n), sbc_bot(n), sbc_top(n), sval_bot(n), sval_top(n), yc)

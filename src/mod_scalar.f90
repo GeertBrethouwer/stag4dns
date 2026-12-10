@@ -22,7 +22,7 @@ module mod_scalar
   use mod_param, only: zmarch, kchunk
   implicit none
   private
-  public :: update_bcs_s, scalar_rhs, theta_rhs_s
+  public :: update_bcs_s, scalar_rhs
 contains
   !
   subroutine update_bcs_s(s, bcb, bct, vb, vt, yc)
@@ -55,23 +55,31 @@ contains
     call toc('bc:ghost_y')
   end subroutine update_bcs_s
   !
-  ! rs = -div(u s) + kappa*(Lx + Lz + yvis*Ly)(s) + qc + qu*u
-  ! (yvis = 1: wall-normal diffusion explicit; 0: treated by theta_rhs_s/helmholtz_y)
-  subroutine scalar_rhs(u, v, w, s, rs, hc, tab, tabbc, dx, dz, kappa, qc, qu, vb, vt, yvis)
+  ! N = -div(u s) + kappa*(Lx + Lz + yvis*Ly)(s) + qc + qu*u
+!   mode 0: rs = N  (yvis = 1: wall-normal diffusion explicit)
+!   mode 1 (theta method, yvis = 0), explicit part of the substage fused into the same kernel:
+!     rs  <- s + gdt*N + zdt*rso + cexp*(Ly s)_interior + ctot*(wall terms),  rso <- N
+!   followed by helmholtz_oop(rs -> s, tab, cimp); cexp = (1-theta) beta dt kappa, ctot = beta dt kappa
+!   (wall data are known at both levels). In mode 0 rso is not referenced (rs may be passed for it).
+  subroutine scalar_rhs(mode, u, v, w, s, rs, rso, hc, tab, tabbc, dx, dz, kappa, qc, qu, vb, vt, yvis, &
+                        gdt, zdt, cexp, ctot)
+    integer,  intent(in) :: mode
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, s
-    real(rp), intent(out) :: rs(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: rs, rso
     real(rp), intent(in) :: hc(jlo:jhi), tab(-nbmax:nbmax,1:ny), tabbc(2,1:ny)
-    real(rp), intent(in) :: dx, dz, kappa, qc, qu, vb, vt, yvis
+    real(rp), intent(in) :: dx, dz, kappa, qc, qu, vb, vt, yvis, gdt, zdt, cexp, ctot
     integer  :: i, j, k, m, nxl_, nzl_, ny_
-    real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, lap, uc
+    real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, lap, uc, rn, a
     integer  :: kb, kc, nkb
+    logical  :: fused
+    fused = (mode == 1)
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     kc = max(kchunk, 1); nkb = (nzl_ + kc - 1)/kc
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
     ! loop order: zmarch (see mod_rhs); the loop body is in scal_rhs.inc
     if (kchunk > 1) then
       ! each thread steps through kchunk consecutive z points
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
       do kb = 1, nkb
         do j = 1, ny_
           do i = 1, nxl_
@@ -83,7 +91,7 @@ contains
         end do
       end do
     else if (zmarch) then
-      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,lap,uc)
+      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
       do j = 1, ny_
         do i = 1, nxl_
           !$acc loop seq
@@ -93,7 +101,7 @@ contains
         end do
       end do
     else
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc)
+      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
       do k = 1, nzl_
         do j = 1, ny_
           do i = 1, nxl_
@@ -103,38 +111,4 @@ contains
       end do
     end if
   end subroutine scalar_rhs
-  !
-  ! explicit part of a theta-method substage (in place), followed by helmholtz_y(s, tab, .., cimp):
-  !   s <- s + gdt*rs + zdt*rso + cexp*(Ly s)_interior + ctot*(wall terms),  rso <- rs
-  ! cexp = (1-theta) beta dt kappa, ctot = beta dt kappa (wall data are known at both levels)
-  subroutine theta_rhs_s(s, rs, rso, tab, tabbc, gdt, zdt, cexp, ctot, vb, vt)
-    real(rp), intent(inout) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), rso(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    real(rp), intent(in) :: rs(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
-    real(rp), intent(in) :: tab(-nbmax:nbmax,1:ny), tabbc(2,1:ny), gdt, zdt, cexp, ctot, vb, vt
-    integer  :: i, j, k, m, nxl_, nzl_, ny_
-    real(rp) :: a
-    nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    !$acc parallel loop collapse(3) default(present) private(a)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          a = 0._rp
-          !$acc loop seq
-          do m = -nbmax, nbmax
-            a = a + tab(m,j)*s(i,j+m,k)
-          end do
-          rso(i,j,k) = gdt*rs(i,j,k) + zdt*rso(i,j,k) + cexp*a + ctot*(tabbc(1,j)*vb + tabbc(2,j)*vt)
-        end do
-      end do
-    end do
-    !$acc parallel loop collapse(3) default(present)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          s(i,j,k) = s(i,j,k) + rso(i,j,k)
-          rso(i,j,k) = rs(i,j,k)
-        end do
-      end do
-    end do
-  end subroutine theta_rhs_s
 end module mod_scalar

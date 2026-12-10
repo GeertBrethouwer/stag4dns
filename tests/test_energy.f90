@@ -51,7 +51,8 @@ program test_energy
          '   relative to sum|u.C(u)| =', g(1)/g(2)
     ! scalar variance: random scalar, walls theta = 0
     call make_scalar()
-    call scalar_rhs(u, v, w, sc, rs, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp)
+    call scalar_rhs(0, u, v, w, sc, rs, rs, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp, &
+                    0._rp, 0._rp, 0._rp, 0._rp)
     call scalar_production(prod, sabs)
     call MPI_Allreduce([prod, sabs], g, 2, MPI_DOUBLE_PRECISION, MPI_SUM, comm_cart, ierr)
     if (myid == 0) write(*,'(a,i2,a,es11.3,a,es11.3)') ' case', icase, ':  sum(s.C(s)) =', g(1), &

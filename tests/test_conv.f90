@@ -130,8 +130,10 @@ contains
     end do
     !$acc enter data copyin(sc) create(rs1, rs2)
     call update_bcs_s(sc, 'D', 'D', 0._rp, 1._rp, yc)
-    call scalar_rhs(u, v, w, sc, rs1, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp)
-    call scalar_rhs(u, v, w, sc, rs2, hc, lyu, lyu_bc, dx, dz, 1._rp, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp)
+    call scalar_rhs(0, u, v, w, sc, rs1, rs1, hc, lyu, lyu_bc, dx, dz, 0._rp, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp, &
+                    0._rp, 0._rp, 0._rp, 0._rp)
+    call scalar_rhs(0, u, v, w, sc, rs2, rs2, hc, lyu, lyu_bc, dx, dz, 1._rp, 0._rp, 0._rp, 0._rp, 1._rp, 1._rp, &
+                    0._rp, 0._rp, 0._rp, 0._rp)
     !$acc update self(rs1, rs2)
     escal = 0
     do k = 1, nz

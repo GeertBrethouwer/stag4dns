@@ -410,7 +410,7 @@ if [ -n "$NSCAL" ]; then
     V=$OUT/scal_ncu; mkdir -p $V/data; cd $V
     mknml $V 1
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
-    SK='scalar_rhs|theta_rhs_s|update_bcs_s|helmholtz|add_buoyancy'
+    SK='scalar_rhs|update_bcs_s|helmholtz|rk_update|add_buoyancy'
     export PROF="$NCU --set full --metrics $M -k regex:$SK -c 16 --import-source no -f -o $V/rank0"
     echo "== Nsight Compute, scalar kernels, nscal=$n"
     srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $X > run.log 2>&1
