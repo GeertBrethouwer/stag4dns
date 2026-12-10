@@ -20,13 +20,16 @@
 #   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
 #   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
-#               "kchunk=16 kchunk=16,mom_split=.true. kchunk=16,mom_cuf=.true."; kchunk=0 means
+#               "kchunk=16 kchunk=16,mom_cuf=.true."; kchunk=0 means
 #               zmarch=.false.; zmarch=.true. also possible; mom_split/mom_cuf=.false. unless given;
 #               items with mom_cuf run with the CUF=1 build, see CUF)
-#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default 'mom_core|conv_u', 6: u, v, w,
+#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default 'mom_core|mod_cuf', 6: u, v, w,
 #               or with mom_split the two kernels of each)
-#   MOM_SPLIT   values of mom_split (&parallel) to time in section 7 (default ".false. .true."; "" = none);
+#   MOM_SPLIT   values of mom_split (&parallel) to time in section 7 (default ".false."; "" = none);
 #               NSTEP_TR steps each; with CUF also mom_cuf=.true.
+#   NSCAL       numbers of scalars to time in section 9 (default "2"; "" = none; scalars not in the restart
+#               are initialised from sinit of input.nml), NSTEP_TR steps each, plus Nsight Compute of the
+#               scalar kernels with the last value
 #   CUF         1 (default): also build with make ... CUF=1 (CUDA Fortran kernel of the convective term of
 #               the u-equation, mod_cuf.F90, switch mom_cuf); if that build fails, its variants are skipped
 #   NCCL_TUNE   NCCL settings to time in section 8 (environment of the ranks; items of several variables
@@ -56,11 +59,12 @@ NSTEP_TR=${NSTEP_TR:-10}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
 MAXREGS=${MAXREGS-0}
-LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_split=.true. kchunk=16,mom_cuf=.true.}
-MOM_SPLIT=${MOM_SPLIT-.false. .true.}
+LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_cuf=.true.}
+MOM_SPLIT=${MOM_SPLIT-.false.}
+NSCAL=${NSCAL-2}
 CUF=${CUF:-1}
 NCCL_TUNE=${NCCL_TUNE-}
-VAR_KERNELS=${VAR_KERNELS:-mom_core|conv_u}
+VAR_KERNELS=${VAR_KERNELS:-mom_core|mod_cuf}
 VAR_COUNT=${VAR_COUNT:-6}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
 
@@ -147,7 +151,7 @@ echo "stag4dns $(cd $S4 && git log -1 --format='%h %s' 2>/dev/null)"
 echo "run directory $RUN"
 nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,clocks.max.mem --format=csv,noheader | head -1
 echo "$CUFMSG"
-[ -n "$XC" ] && grep -E 'conv_u_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
+[ -n "$XC" ] && grep -E 'mom_u_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
 } > $SUM
 
 # ---- 1. Nsight Systems: NSTEP_NSYS steps, kernel time summary of rank 0
@@ -271,8 +275,8 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
       python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
       if [ $B = "$XC" ]; then
         $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
-        python3 $S4/tools/ncu_stalls.py raw_all.csv conv_u $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
-        $NCU -i rank0.ncu-rep --page details 2>&1 | grep -A200 'conv_u_kernel' | \
+        python3 $S4/tools/ncu_stalls.py raw_all.csv mom_u_kernel $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
+        $NCU -i rank0.ncu-rep --page details 2>&1 | grep -A200 'mom_u_kernel' | \
           grep -E 'Registers Per Thread|Shared Memory Per Block|Static Shared|Achieved Occupancy|Theoretical Occupancy|Block Limit (Registers|Shared Mem)' | head -8
       fi
     else
@@ -310,7 +314,7 @@ fi
 # ---- 7. momentum kernels in one or two kernels per component (mom_split): timers of short runs
 if [ -n "$MOM_SPLIT" ]; then
   {
-  echo; echo "==================== 7. momentum kernels split (mom_split, $NSTEP_TR steps each, no profiler) ===================="
+  echo; echo "==================== 7. momentum kernels: mom_split, mom_cuf ($NSTEP_TR steps each, no profiler) ===================="
   printf '%-10s %12s %12s\n' mom_split "s/step" "rhs"
   } >> $SUM
   for t in $MOM_SPLIT; do
@@ -342,7 +346,7 @@ if [ -n "$MOM_SPLIT" ]; then
   for t in $MOM_SPLIT; do echo "  mom_split=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_${t//./}/run.log | tail -1)"; done
   if [ -n "$XC" ]; then
     echo "  mom_cuf:        $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_cuf/run.log | tail -1)"
-    grep -E 'mom_cuf|conv_u_cuf' $OUT/split_cuf/run.log | sed 's/^/  /'
+    grep -E -A1 'mom_cuf check|mom_u_cuf' $OUT/split_cuf/run.log | sed 's/^/  /'
   fi
   } >> $SUM
 fi
@@ -372,6 +376,57 @@ if [ -n "$NCCL_TUNE" ]; then
   echo "last log line of each run (must agree up to round-off):"
   n=0; for t in $NCCL_TUNE; do n=$((n+1)); echo "  $t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/nccl_$n/run.log | tail -1)"; done
   } >> $SUM
+fi
+
+# ---- 9. scalars: timers of short runs with NSCAL scalars, Nsight Compute of the scalar kernels
+if [ -n "$NSCAL" ]; then
+  {
+  echo; echo "==================== 9. scalars ($NSTEP_TR steps each, no profiler; default build) ===================="
+  printf '%-6s %12s %12s %12s %12s\n' nscal "s/step" "scalars" "rhs" "implicit_y"
+  } >> $SUM
+  for n in $NSCAL; do
+    V=$OUT/scal_$n; mkdir -p $V/data; cd $V
+    mknml $V $NSTEP_TR
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
+    echo "== nscal=$n"
+    srun --mpi=pmix env $NCCL_TASK_ENV $X > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+    sc=$(awk '$1=="scalars"{print $6}' run.log | tail -1)
+    rh=$(awk '$1=="rhs"{print $6}' run.log | tail -1)
+    iy=$(awk '$1=="implicit_y"{print $6}' run.log | tail -1)
+    printf '%-6s %12s %12s %12s %12s\n' $n "${st:-failed}" "$sc" "$rh" "$iy" >> $SUM
+  done
+  {
+  echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.)"
+  for n in $NSCAL; do
+    echo "---- timers, nscal=$n"
+    sed -n '/^ name /,/^ ----/p' $OUT/scal_$n/run.log | grep -v '^ ----'
+    grep -E 'scalar .* not in the restart' $OUT/scal_$n/run.log | head -2
+  done
+  } >> $SUM
+  if [ -n "$NCU" ]; then
+    n=${NSCAL##* }
+    V=$OUT/scal_ncu; mkdir -p $V/data; cd $V
+    mknml $V 1
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
+    SK='scalar_rhs|theta_rhs_s|update_bcs_s|helmholtz|add_buoyancy'
+    export PROF="$NCU --set full --metrics $M -k regex:$SK -c 16 --import-source no -f -o $V/rank0"
+    echo "== Nsight Compute, scalar kernels, nscal=$n"
+    srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $X > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    {
+    echo; echo "---- scalar kernels (Nsight Compute, rank 0, nscal=$n, 16 launches of $SK)"
+    if [ -f rank0.ncu-rep ]; then
+      $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
+      python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
+      $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
+      python3 $S4/tools/ncu_stalls.py raw_all.csv scalar_rhs $NPTS || echo "(stalls failed)"
+    else
+      echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
+    fi
+    } >> $SUM
+  fi
 fi
 
 echo "done: send $SUM"

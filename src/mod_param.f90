@@ -107,8 +107,8 @@ module mod_param
   ! stag4dns extension: momentum kernels split into the convective part and the rest (two kernels
   ! per component, fewer registers each; same results)
   logical :: mom_split = .false.
-  ! stag4dns extension (test): convective term of the u-equation by a CUDA Fortran kernel with
-  ! shared-memory tiling (mod_cuf.F90; only in a GPU build with make ... CUF=1), the rest as with mom_split
+  ! stag4dns extension (test): the u-equation (whole right-hand side) by a CUDA Fortran kernel with
+  ! shared-memory tiling (mod_cuf.F90; only in a GPU build with make ... CUF=1)
   logical :: mom_cuf = .false.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
@@ -253,7 +253,7 @@ contains
       write(*,'(a)') '  rhs kernels: each thread steps through z (zmarch = .true.)'
     end if
     if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
-    if (mom_cuf) write(*,'(a)') '  u-equation: convective part by the CUDA Fortran kernel of mod_cuf (mom_cuf)'
+    if (mom_cuf) write(*,'(a)') '  u-equation: CUDA Fortran kernel of mod_cuf (mom_cuf)'
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

@@ -35,12 +35,14 @@ module mod_rhs
   use mod_timer
   use mod_param, only: zmarch, kchunk, mom_split, mom_cuf
 #ifdef _CUF
-  use mod_cuf, only: conv_u_cuf
+  use mod_cuf, only: mom_u_cuf
 #endif
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
-  logical :: cuf_checked = .false.   ! mom_cuf: result of the CUDA kernel compared once with the OpenACC one
+  ! mom_cuf: the result of the CUDA kernel is compared once (first call) with that of the OpenACC code
+  logical :: cuf_checked = .false., cuf_ref = .false.
+  real(rp), allocatable :: cuf_ru(:,:,:), cuf_ruo(:,:,:)
 contains
   !
   subroutine update_bcs(u, v, w, uwb, uwt)
@@ -109,7 +111,7 @@ contains
                   uwb, uwt, 0._rp, gdt, zdt, cexp, ctot, pfac)
   end subroutine momentum_rhs_imp
   !
-  subroutine mom_core(mode, u, v, w, ru, rv, rw, ruo, rvo, rwo, p, gpt, hc, hf, lyu, lyu_bc, lyv, dx, dz, nu, fx, &
+  recursive subroutine mom_core(mode, u, v, w, ru, rv, rw, ruo, rvo, rwo, p, gpt, hc, hf, lyu, lyu_bc, lyv, dx, dz, nu, fx, &
                       uwb, uwt, yvis, gdt, zdt, cexp, ctot, pfac)
     integer,  intent(in) :: mode
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, p
@@ -128,17 +130,29 @@ contains
     pgx = pfac/dx; pgz = pfac/dz; fused = (mode == 1)
     !
     !=========================== u-equation (x-face i, y-centre j, z-centre k)
-    if (mom_split .or. mom_cuf) then
-      ! convective part into ru
-      if (mom_cuf) then
+    if (mom_cuf .and. .not. cuf_ref) then
 #ifdef _CUF
-        ! CUDA Fortran kernel with shared-memory tiling (mod_cuf; test)
-        !$acc host_data use_device(u, v, w, ru, hc)
-        call conv_u_cuf(u, v, w, ru, hc, nxl_, ny_, nzl_, jlo, jhi, kchunk, idx, idz)
-        !$acc end host_data
-        if (.not. cuf_checked) call check_cuf(u, v, w, ru, hc, idx, idz)
+      ! whole u-equation by the CUDA Fortran kernel of mod_cuf (shared-memory tiling; test).
+      ! First call: reference result of the OpenACC code (this routine, u-equation only) into
+      ! cuf_ru/cuf_ruo, compared with the CUDA result below.
+      if (.not. cuf_checked) then
+        allocate(cuf_ru, mold=ru); allocate(cuf_ruo, mold=ru)
+        !$acc enter data create(cuf_ru, cuf_ruo)
+        call copy3(ruo, cuf_ruo)
+        cuf_ref = .true.
+        call mom_core(mode, u, v, w, cuf_ru, rv, rw, cuf_ruo, rvo, rwo, p, gpt, hc, hf, lyu, lyu_bc, lyv, &
+                      dx, dz, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pfac)
+        cuf_ref = .false.
+      end if
+      !$acc host_data use_device(u, v, w, p, ru, ruo, hc, lyu, lyu_bc)
+      call mom_u_cuf(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
+                     idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+      !$acc end host_data
+      if (.not. cuf_checked) call check_cuf(mode, ru, ruo)
 #endif
-      else if (kchunk > 1) then
+    else if (mom_split) then
+      ! convective part into ru
+      if (kchunk > 1) then
         !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
         do kb = 1, nkb
           do j = 1, ny_
@@ -220,6 +234,7 @@ contains
         end do
       end do
     end if
+    if (cuf_ref) return      ! reference pass of the mom_cuf check: u-equation only
     !
     !=========================== v-equation (x-centre i, y-face j, z-centre k)
     if (mom_split) then
@@ -384,30 +399,59 @@ contains
     end if
   end subroutine mom_core
   !
-  ! mom_cuf: first call, the convective term of the u-equation of the CUDA kernel (in ru) against that of
-  ! the OpenACC code (mom_u_c.inc); max |difference| / max |conv| of rank 0 to standard output
-  subroutine check_cuf(u, v, w, ru, hc, idx, idz)
-    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, ru
-    real(rp), intent(in) :: hc(jlo:jhi), idx, idz
-    integer  :: i, j, k, nxl_, nzl_, ny_
-    real(rp) :: cx, cy, cz, fm3, fm1, fp1, fp3, dmax, cmax
-    nxl_ = nxl; nzl_ = nzl; ny_ = ny
-    cuf_checked = .true.
-    dmax = 0; cmax = 0
-    !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3) &
-    !$acc   reduction(max:dmax,cmax)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-#include "mom_u_c.inc"
-          dmax = max(dmax, abs(ru(i,j,k) - (cx+cy+cz)))
-          cmax = max(cmax, abs(cx+cy+cz))
+  ! b <- a (interior and halos)
+  subroutine copy3(a, b)
+    real(rp), intent(in),  dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a
+    real(rp), intent(out), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: b
+    integer :: i, j, k, nxl_, nzl_
+    nxl_ = nxl; nzl_ = nzl
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1-ng, nzl_+ng
+      do j = jlo, jhi
+        do i = 1-ng, nxl_+ng
+          b(i,j,k) = a(i,j,k)
         end do
       end do
     end do
-    if (myid == 0) write(*,'(a,es10.3,a,es10.3)') ' mom_cuf check (rank 0): max |conv_u CUDA - OpenACC| =', &
-      dmax, ', max |conv_u| =', cmax
+  end subroutine copy3
+  !
+  ! mom_cuf, first call: u-equation result of the CUDA kernel (ru, and ruo in the fused mode 1) against
+  ! the OpenACC reference (cuf_ru, cuf_ruo); max |difference| / max |value| of rank 0 to standard output
+  subroutine check_cuf(mode, ru, ruo)
+    integer,  intent(in) :: mode
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, ruo
+    real(rp) :: d1, m1, d2, m2
+    cuf_checked = .true.
+    call max_diff(ru, cuf_ru, d1, m1)
+    call max_diff(ruo, cuf_ruo, d2, m2)
+    if (myid == 0) then
+      write(*,'(a,i0,a,es10.3,a,es10.3)') ' mom_cuf check (rank 0, mode ', mode, '): ru:  max |CUDA - OpenACC| =', &
+        d1, ', max |ru| =', m1
+      if (mode == 1) write(*,'(a,es10.3,a,es10.3)') '                              ruo: max |CUDA - OpenACC| =', &
+        d2, ', max |ruo| =', m2
+    end if
+    !$acc exit data delete(cuf_ru, cuf_ruo)
+    deallocate(cuf_ru, cuf_ruo)
   end subroutine check_cuf
+  !
+  ! d = max |a - ar|, m = max |ar| over the interior points of the u-equation
+  subroutine max_diff(a, ar, d, m)
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ar
+    real(rp), intent(out) :: d, m
+    integer  :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: dd, mm
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    dd = 0; mm = 0
+    !$acc parallel loop gang vector collapse(3) default(present) reduction(max:dd,mm)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+          dd = max(dd, abs(a(i,j,k) - ar(i,j,k))); mm = max(mm, abs(ar(i,j,k)))
+        end do
+      end do
+    end do
+    d = dd; m = mm
+  end subroutine max_diff
   !
   ! Boussinesq buoyancy of one scalar: (ru,rv,rw) += f*s, f = -ri*gvec, with s interpolated
   ! (4th order) from the cell centres to the u, v, w points (y ghosts of s must be valid)
