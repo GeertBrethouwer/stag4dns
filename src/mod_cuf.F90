@@ -30,7 +30,9 @@
 !      mode 1); v(k-3..k+3) in registers.
 !   w: shared w of plane k (i-3..i+3, j-4..j+4), u interpolated in z at the x-faces i-2..i+1 and
 !      v interpolated in z at the y-faces j-2..j+1 (computed from u, v of the planes k-1..k+2 kept
-!      in registers by the threads that load them); w(k-3..k+3) and p(k-1..k+2) in registers.
+!      in registers by the threads that load them; the halo faces of su and sv share one register set,
+!      at most one halo face per thread); w(k-3..k+3) in registers, p(k-1..k+2) of each thread in a
+!      shared-memory ring (fewer registers: 128 at most, launch bound)
 !-----------------------------------------------------------------------
 module mod_cuf
 #ifdef _CUF
@@ -385,12 +387,13 @@ contains
     real(rp), device, intent(inout) :: rwo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), device, intent(in)    :: hc(jlo:jhi), lyu(-nbmax:nbmax, 1:ny)
     real(rp), shared :: sw(-2:TX+3, 1-HY:TY+HY), su(-1:TX+1, 1:TY), sv(1:TX, -1:TY+1), sl(-nbmax:nbmax, 1:TY)
-    integer  :: ti, tj, i0, j0, i, j, ic, jc, k, ks, ke, m
-    integer  :: ga1, ga2, gb1, gb2, gf1, gf2, gi, gd1, gd2, ge
-    logical  :: act, fused, xa2, ya2, xu2, yv2
-    real(rp) :: qa1, qa2, qa3, qa4, qu1, qu2, qv1, qv2, qn, qp, qo, ro
-    real(rp) :: wm3, wm2, wm1, w0, wp1, wp2, wp3, pm1, p0, pp1, pp2, hcj
-    real(rp) :: u1m, u10, u1p, u1q, u2m, u20, u2p, u2q, v1m, v10, v1p, v1q, v2m, v20, v2p, v2q
+    real(rp), shared :: sp(1:TX, 1:TY, 0:3)     ! p(i,j,k-1..k+2) of each thread (ring over k, mode 1)
+    integer  :: ti, tj, i0, j0, i, j, ic, jc, k, ks, ke, m, l, hk, hx, hy
+    integer  :: ga1, ga2, gb1, gb2, gf1, gi, gd1, ge, gxh, gyh
+    logical  :: act, fused, xa2, ya2
+    real(rp) :: qa1, qa2, qa3, qa4, qu1, qv1, qh, qn, qp, qo, ro
+    real(rp) :: wm3, wm2, wm1, w0, wp1, wp2, wp3, hcj
+    real(rp) :: u1m, u10, u1p, u1q, v1m, v10, v1p, v1q, h1m, h10, h1p, h1q
     real(rp) :: fm3, fm1, fp1, fp3, cx, cy, cz, cnv, vl, lap, rn
     !
     ti = threadIdx%x; tj = threadIdx%y
@@ -401,32 +404,41 @@ contains
     fused = (mode == 1)
     ic = min(i, nxl); jc = min(j, ny)
     ! tile entries of this thread: sw (ti-3, tj-HY) [+TX if xa2] x [+TY if ya2];
-    ! su (ti-2, tj) [+TX if xu2] and sv (ti, tj-2) [+TY if yv2] from u, v of the planes k-1..k+2 in registers
+    ! su (ti-2, tj) and sv (ti, tj-2) from u, v of the planes k-1..k+2 in registers; the rest of su and sv
+    ! (hk = 1: sv rows TY-1..TY+1, threads tj <= 3; hk = 2: su columns TX-1..TX+1, the next 3*TY threads)
+    ! with one more register set (hx, hy: its entry)
     xa2 = (ti-3+TX <= TX+3); ya2 = (tj-HY+TY <= TY+HY)
-    xu2 = (ti-2+TX <= TX+1); yv2 = (tj-2+TY <= TY+1)
     ga1 = min(i0+ti-3, nxl+ng); ga2 = min(i0+ti-3+TX, nxl+ng)
     gb1 = min(j0+tj-HY, jhi);   gb2 = min(j0+tj-HY+TY, jhi)
-    gf1 = min(i0+ti-2, nxl+ng); gf2 = min(i0+ti-2+TX, nxl+ng)
-    gd1 = min(j0+tj-2, jhi);    gd2 = min(j0+tj-2+TY, jhi)
+    gf1 = min(i0+ti-2, nxl+ng)
+    gd1 = min(j0+tj-2, jhi)
     gi  = min(i0+ti, nxl+ng);   ge  = min(j0+tj, jhi)
-    qa2 = 0; qa3 = 0; qa4 = 0; qu2 = 0; qv2 = 0; qp = 0; qo = 0
-    u20 = 0; u2p = 0; u2q = 0; v20 = 0; v2p = 0; v2q = 0; p0 = 0; pp1 = 0; pp2 = 0
+    l = ti + (tj-1)*TX
+    hk = 0; hx = 1; hy = 1; gxh = gi; gyh = ge
+    if (l <= 3*TX) then
+      hk = 1; hx = ti; hy = tj-2+TY; gxh = gi; gyh = min(j0+hy, jhi)
+    else if (l <= 3*TX+3*TY) then
+      hk = 2; hx = TX-1 + (l-3*TX-1)/TY; hy = mod(l-3*TX-1, TY) + 1
+      gxh = min(i0+hx, nxl+ng); gyh = min(j0+hy, jhi)
+    end if
+    qa2 = 0; qa3 = 0; qa4 = 0; qh = 0; qp = 0; qo = 0
+    h10 = 0; h1p = 0; h1q = 0
     if (ti <= 2*nbmax+1) sl(ti-1-nbmax, tj) = lyu(ti-1-nbmax, jc)
     hcj = hc(jc)
-    ! registers before plane ks: w(ks-3..ks+2); u, v of the planes ks-1..ks+1; p(ks-1..ks+1)
+    ! registers before plane ks: w(ks-3..ks+2); u, v of the planes ks-1..ks+1; p(ks-1..ks+1) into sp
     wm3 = 0
     wm2 = w(ic,jc,ks-3); wm1 = w(ic,jc,ks-2); w0 = w(ic,jc,ks-1)
     wp1 = w(ic,jc,ks);   wp2 = w(ic,jc,ks+1); wp3 = w(ic,jc,ks+2)
     u10 = u(gf1,ge,ks-1); u1p = u(gf1,ge,ks); u1q = u(gf1,ge,ks+1)
-    if (xu2) then
-      u20 = u(gf2,ge,ks-1); u2p = u(gf2,ge,ks); u2q = u(gf2,ge,ks+1)
-    end if
     v10 = v(gi,gd1,ks-1); v1p = v(gi,gd1,ks); v1q = v(gi,gd1,ks+1)
-    if (yv2) then
-      v20 = v(gi,gd2,ks-1); v2p = v(gi,gd2,ks); v2q = v(gi,gd2,ks+1)
+    if (hk == 1) then
+      h10 = v(gxh,gyh,ks-1); h1p = v(gxh,gyh,ks); h1q = v(gxh,gyh,ks+1)
+    else if (hk == 2) then
+      h10 = u(gxh,gyh,ks-1); h1p = u(gxh,gyh,ks); h1q = u(gxh,gyh,ks+1)
     end if
     if (fused) then
-      p0 = p(ic,jc,ks-1); pp1 = p(ic,jc,ks); pp2 = p(ic,jc,ks+1)
+      sp(ti,tj,iand(ks-1,3)) = p(ic,jc,ks-1); sp(ti,tj,iand(ks,3)) = p(ic,jc,ks)
+      sp(ti,tj,iand(ks+1,3)) = p(ic,jc,ks+1)
     end if
     ! loads for plane ks
     qn = w(ic,jc,ks+3)
@@ -435,9 +447,12 @@ contains
     if (ya2) qa3 = w(ga1,gb2,ks)
     if (xa2 .and. ya2) qa4 = w(ga2,gb2,ks)
     qu1 = u(gf1,ge,ks+2)
-    if (xu2) qu2 = u(gf2,ge,ks+2)
     qv1 = v(gi,gd1,ks+2)
-    if (yv2) qv2 = v(gi,gd2,ks+2)
+    if (hk == 1) then
+      qh = v(gxh,gyh,ks+2)
+    else if (hk == 2) then
+      qh = u(gxh,gyh,ks+2)
+    end if
     if (fused) then
       qp = p(ic,jc,ks+2)
       qo = rwo(ic,jc,ks)
@@ -452,18 +467,18 @@ contains
       ! u, v of the planes k-1..k+2; interpolated in z at the x-faces / y-faces (each face once)
       u1m = u10; u10 = u1p; u1p = u1q; u1q = qu1
       su(ti-2,tj) = b1*(u10+u1p) - b3*(u1m+u1q)
-      if (xu2) then
-        u2m = u20; u20 = u2p; u2p = u2q; u2q = qu2
-        su(ti-2+TX,tj) = b1*(u20+u2p) - b3*(u2m+u2q)
-      end if
       v1m = v10; v10 = v1p; v1p = v1q; v1q = qv1
       sv(ti,tj-2) = b1*(v10+v1p) - b3*(v1m+v1q)
-      if (yv2) then
-        v2m = v20; v20 = v2p; v2p = v2q; v2q = qv2
-        sv(ti,tj-2+TY) = b1*(v20+v2p) - b3*(v2m+v2q)
+      if (hk > 0) then
+        h1m = h10; h10 = h1p; h1p = h1q; h1q = qh
+        if (hk == 1) then
+          sv(hx,hy) = b1*(h10+h1p) - b3*(h1m+h1q)
+        else
+          su(hx,hy) = b1*(h10+h1p) - b3*(h1m+h1q)
+        end if
       end if
       wm3 = wm2; wm2 = wm1; wm1 = w0; w0 = wp1; wp1 = wp2; wp2 = wp3; wp3 = qn
-      pm1 = p0; p0 = pp1; pp1 = pp2; pp2 = qp
+      if (fused) sp(ti,tj,iand(k+2,3)) = qp      ! (the slot of k-2, no longer used by this thread)
       ro = qo
       call syncthreads()
       ! issue the loads for plane k+1 (used in the next pass)
@@ -474,9 +489,12 @@ contains
         if (ya2) qa3 = w(ga1,gb2,k+1)
         if (xa2 .and. ya2) qa4 = w(ga2,gb2,k+1)
         qu1 = u(gf1,ge,k+3)
-        if (xu2) qu2 = u(gf2,ge,k+3)
         qv1 = v(gi,gd1,k+3)
-        if (yv2) qv2 = v(gi,gd2,k+3)
+        if (hk == 1) then
+          qh = v(gxh,gyh,k+3)
+        else if (hk == 2) then
+          qh = u(gxh,gyh,k+3)
+        end if
         if (fused) then
           qp = p(ic,jc,k+3)
           qo = rwo(ic,jc,k+1)
@@ -512,7 +530,9 @@ contains
       rn = -cnv + nu*lap
       if (act) then
         if (fused) then
-          rw(i,j,k) = w0 + gdt*rn + zdt*ro + cexp*vl - pgz*(a1*(pp1-p0) - a3*(pp2-pm1))
+          rw(i,j,k) = w0 + gdt*rn + zdt*ro + cexp*vl &
+                    - pgz*(a1*(sp(ti,tj,iand(k+1,3))-sp(ti,tj,iand(k,3))) &
+                         - a3*(sp(ti,tj,iand(k+2,3))-sp(ti,tj,iand(k-1,3))))
           rwo(i,j,k) = rn
         else
           rw(i,j,k) = rn

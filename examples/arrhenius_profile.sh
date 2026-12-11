@@ -33,8 +33,10 @@
 #               are initialised from sinit of input.nml), NSTEP_TR steps each, plus Nsight Compute of the
 #               scalar kernels with the last value; with CUF also with scal_cuf=.true. (CUDA Fortran
 #               kernel of the scalar right-hand side)
-#   CUF         1 (default): also build with make ... CUF=1 (CUDA Fortran kernel of the convective term of
-#               the u-equation, mod_cuf.F90, switch mom_cuf); if that build fails, its variants are skipped
+#   CUF         1 (default): also build with make ... CUF=1 (CUDA Fortran kernels of mod_cuf.F90, switches
+#               mom_cuf, scal_cuf); if that build fails, its variants are skipped. The other builds are made
+#               with CUF=0, and all runs start with mom_cuf = scal_cuf = .false. (whatever input.nml says):
+#               sections 1-3 are of the OpenACC kernels, the CUDA kernels only where a variant sets them
 #   NCCL_TUNE   NCCL settings to time in section 8 (environment of the ranks; items of several variables
 #               joined by commas, "default" = none), NSTEP_TR steps each; default "" = no section 8
 #               (profile of 8 Dec 2026: P2P chunk size and channel numbers make no difference), e.g.
@@ -103,7 +105,7 @@ fi
 for r in $MAXREGS default; do
   # (serial make: the compiler messages of different files must not be interleaved)
   touch $S4/src/mod_rhs.f90 $S4/src/mod_implicit.f90 $S4/src/mod_poisson.f90 $S4/src/stag4dns.f90 $S4/src/mod_param.f90
-  MK="make -j 1 CONFIG=configs/arrhenius.mk"; [ $r = default ] || MK="$MK RHS_MAXREG=$r"
+  MK="make -j 1 CONFIG=configs/arrhenius.mk CUF=0"; [ $r = default ] || MK="$MK RHS_MAXREG=$r"
   if ! (cd $S4 && $MK) > $OUT/build_r$r.log 2>&1; then
     echo "building stag4dns ($MK) FAILED ($OUT/build_r$r.log):"; tail -30 $OUT/build_r$r.log; exit 1
   fi
@@ -134,7 +136,8 @@ IT=$(python3 $S4/tools/nml_set.py $RUN/input.nml --get init:init_type)
 mknml() {   # mknml <dir> <nstep>
   python3 $S4/tools/nml_set.py $RUN/input.nml $1/input.nml time:nstep=$2 "init:restart_file='$RF'" \
     "output:data_dir='data'" output:iout_restart=0 output:iout_save_stats=0 output:iout_samples=0 \
-    output:tout_samples=0.0 output:iout_field=0 output:timing=.true. output:timing_sync=.true.
+    output:tout_samples=0.0 output:iout_field=0 output:timing=.true. output:timing_sync=.true. \
+    parallel:mom_cuf=.false. parallel:scal_cuf=.false.
 }
 mknml $OUT/nsys $NSTEP_NSYS
 mknml $OUT/ncu 1
