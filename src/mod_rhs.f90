@@ -30,6 +30,7 @@
 ! ru/rv/rw) and the rest (reads it back): about half the registers each, 2 words per point more traffic.
 !-----------------------------------------------------------------------
 module mod_rhs
+  use mpi
   use mod_types
   use mod_decomp
   use mod_timer
@@ -41,8 +42,9 @@ module mod_rhs
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
   public :: copy3, max_diff       ! also for the scal_cuf check of mod_scalar
-  ! mom_cuf: the result of the CUDA kernel is compared once (first call) with that of the OpenACC code
-  logical :: cuf_checked = .false., cuf_ref = .false.
+  ! mom_cuf: the results of the CUDA kernels are compared once per mode (first call) with those of the
+  ! OpenACC code; an equation whose results differ goes back to the OpenACC kernel (see check_cuf)
+  logical :: cuf_checked(0:1) = .false., cuf_ref = .false.
   real(rp), allocatable, dimension(:,:,:) :: cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo
 contains
   !
@@ -136,7 +138,7 @@ contains
     cu = .false.; cv = .false.; cw = .false.
     if (mom_cuf .and. .not. cuf_ref) then
       cu = index(mom_cuf_eqs, 'u') > 0; cv = index(mom_cuf_eqs, 'v') > 0; cw = index(mom_cuf_eqs, 'w') > 0
-      if (.not. cuf_checked) then
+      if (.not. cuf_checked(mode)) then
         allocate(cuf_ru, mold=ru); allocate(cuf_rv, mold=ru); allocate(cuf_rw, mold=ru)
         allocate(cuf_ruo, mold=ru); allocate(cuf_rvo, mold=ru); allocate(cuf_rwo, mold=ru)
         !$acc enter data create(cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo)
@@ -416,7 +418,7 @@ contains
         end do
       end do
     end if
-    if (mom_cuf .and. .not. cuf_ref .and. .not. cuf_checked) call check_cuf(mode, ru, rv, rw, ruo, rvo, rwo, cu, cv, cw)
+    if (mom_cuf .and. .not. cuf_ref .and. .not. cuf_checked(mode)) call check_cuf(mode, ru, rv, rw, ruo, rvo, rwo, cu, cv, cw)
   end subroutine mom_core
   !
   ! b <- a (interior and halos)
@@ -435,42 +437,57 @@ contains
     end do
   end subroutine copy3
   !
-  ! mom_cuf, first call: results of the CUDA kernels (ru, rv, rw, and ruo, rvo, rwo in the fused mode 1)
-  ! against the OpenACC reference (cuf_r*); max |difference| / max |value| of rank 0 to standard output
+  ! mom_cuf, first call of each mode: results of the CUDA kernels (ru, rv, rw, and ruo, rvo, rwo in the
+  ! fused mode 1) against the OpenACC reference (cuf_r*); max |difference| and max |value| over all ranks to
+  ! standard output. Any difference (the kernels are bit-identical): the reference result is kept and the
+  ! equation is done by the OpenACC kernel from then on (its letter removed from mom_cuf_eqs).
   subroutine check_cuf(mode, ru, rv, rw, ruo, rvo, rwo, cu, cv, cw)
     integer,  intent(in) :: mode
-    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, rv, rw, ruo, rvo, rwo
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, rv, rw, ruo, rvo, rwo
     logical,  intent(in) :: cu, cv, cw
-    cuf_checked = .true.
-    if (cu) call report('ru', ru, cuf_ru, ny)
-    if (cv) call report('rv', rv, cuf_rv, ny-1)
-    if (cw) call report('rw', rw, cuf_rw, ny)
-    if (mode == 1) then
-      if (cu) call report('ruo', ruo, cuf_ruo, ny)
-      if (cv) call report('rvo', rvo, cuf_rvo, ny-1)
-      if (cw) call report('rwo', rwo, cuf_rwo, ny)
-    end if
+    cuf_checked(mode) = .true.
+    if (cu) call check_eq('u', ru, cuf_ru, ruo, cuf_ruo, ny)
+    if (cv) call check_eq('v', rv, cuf_rv, rvo, cuf_rvo, ny-1)
+    if (cw) call check_eq('w', rw, cuf_rw, rwo, cuf_rwo, ny)
     !$acc exit data delete(cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo)
     deallocate(cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo)
   contains
-    subroutine report(name, a, ar, jm)
-      character(len=*), intent(in) :: name
-      real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ar
+    subroutine check_eq(c, a, ar, ao, aro, jm)
+      character(len=1), intent(in) :: c
+      real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ao
+      real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ar, aro
       integer, intent(in) :: jm
-      real(rp) :: d, m
-      call max_diff(a, ar, d, m, jm)
-      if (myid == 0) write(*,'(a,i0,4a,es10.3,3a,es10.3)') ' mom_cuf check (rank 0, mode ', mode, '): ', &
-        name, repeat(' ', 4-len(name)), 'max |CUDA - OpenACC| =', d, ', max |', name, '| =', m
-    end subroutine report
+      real(rp) :: d1, m1, d2, m2
+      integer  :: n
+      call max_diff(a, ar, d1, m1, jm, .true.)
+      d2 = 0; m2 = 0
+      if (mode == 1) call max_diff(ao, aro, d2, m2, jm, .true.)     ! (mode 0: ao is a)
+      if (myid == 0) then
+        write(*,'(a,i0,3a,es10.3,3a,es10.3)') ' mom_cuf check (all ranks, mode ', mode, '): r', c, &
+          '  max |CUDA - OpenACC| =', d1, ', max |r', c, '| =', m1
+        if (mode == 1) write(*,'(a,i0,3a,es10.3,3a,es10.3)') ' mom_cuf check (all ranks, mode ', mode, '): r', c, &
+          'o max |CUDA - OpenACC| =', d2, ', max |r', c, 'o| =', m2
+      end if
+      if (d1 > 0 .or. d2 > 0) then
+        call copy3(ar, a)
+        if (mode == 1) call copy3(aro, ao)
+        n = index(mom_cuf_eqs, c)
+        mom_cuf_eqs(n:n) = ' '
+        if (myid == 0) write(*,'(3a)') ' WARNING: mom_cuf: the CUDA kernel of the ', c, &
+          '-equation differs from the OpenACC kernel; the OpenACC result is used, and the OpenACC kernel from now on'
+      end if
+    end subroutine check_eq
   end subroutine check_cuf
   !
-  ! d = max |a - ar|, m = max |ar| over the interior points 1..nxl, 1..ny (or 1..jmax), 1..nzl
-  subroutine max_diff(a, ar, d, m, jmax)
+  ! d = max |a - ar|, m = max |ar| over the interior points 1..nxl, 1..ny (or 1..jmax), 1..nzl of the rank
+  ! (global = .true.: of all ranks)
+  subroutine max_diff(a, ar, d, m, jmax, global)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ar
     real(rp), intent(out) :: d, m
     integer, intent(in), optional :: jmax
-    integer  :: i, j, k, nxl_, nzl_, ny_
-    real(rp) :: dd, mm
+    logical, intent(in), optional :: global
+    integer  :: i, j, k, nxl_, nzl_, ny_, ierr
+    real(rp) :: dd, mm, buf(2)
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     if (present(jmax)) ny_ = jmax
     dd = 0; mm = 0
@@ -483,6 +500,13 @@ contains
       end do
     end do
     d = dd; m = mm
+    if (present(global)) then
+      if (global) then
+        buf = [d, m]
+        call MPI_Allreduce(MPI_IN_PLACE, buf, 2, MPI_DOUBLE_PRECISION, MPI_MAX, comm_cart, ierr)
+        d = buf(1); m = buf(2)
+      end if
+    end if
   end subroutine max_diff
   !
   ! Boussinesq buoyancy of one scalar: (ru,rv,rw) += f*s, f = -ri*gvec, with s interpolated

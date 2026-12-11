@@ -53,7 +53,7 @@
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=72
-#SBATCH -t 01:30:00
+#SBATCH -t 02:00:00
 
 module load GPU/buildenv-nvhpc/25.9-cu13.0
 
@@ -356,7 +356,7 @@ if [ -n "$MOM_SPLIT" ]; then
   for t in $MOM_SPLIT; do echo "  mom_split=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_${t//./}/run.log | tail -1)"; done
   if [ -n "$XC" ]; then
     echo "  mom_cuf:        $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_cuf/run.log | tail -1)"
-    grep -E 'mom_cuf check|mom_._cuf' $OUT/split_cuf/run.log | sed 's/^/  /'
+    grep -E 'mom_cuf check|mom_._cuf|WARNING' $OUT/split_cuf/run.log | sed 's/^/  /'
   fi
   } >> $SUM
 fi
@@ -428,13 +428,13 @@ if [ -n "$NSCAL" ]; then
       sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_cuf/run.log | grep -v '^ ----'
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_cuf/run.log | tail -1)"
       echo "  same step, OpenACC: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_$n/run.log | tail -1)"
-      grep -E -A1 'scal_cuf check|scal_cuf_run' $OUT/scal_${n}_cuf/run.log | sed 's/^/  /'
+      grep -E -A1 'scal_cuf check|scal_cuf_run|WARNING' $OUT/scal_${n}_cuf/run.log | sed 's/^/  /'
     fi
     if [ -f $OUT/scal_${n}_all/run.log ]; then
       echo "---- timers, nscal=$n, mom_cuf=.true., scal_cuf=.true."
       sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_all/run.log | grep -v '^ ----'
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_all/run.log | tail -1)"
-      grep -E 'cuf check|_cuf: launch|scal_cuf_run' $OUT/scal_${n}_all/run.log | sed 's/^/  /'
+      grep -E 'cuf check|_cuf: launch|scal_cuf_run|WARNING' $OUT/scal_${n}_all/run.log | sed 's/^/  /'
     fi
   done
   } >> $SUM

@@ -388,7 +388,7 @@ contains
     real(rp), device, intent(in)    :: hc(jlo:jhi), lyu(-nbmax:nbmax, 1:ny)
     real(rp), shared :: sw(-2:TX+3, 1-HY:TY+HY), su(-1:TX+1, 1:TY), sv(1:TX, -1:TY+1), sl(-nbmax:nbmax, 1:TY)
     real(rp), shared :: sp(1:TX, 1:TY, 0:3)     ! p(i,j,k-1..k+2) of each thread (ring over k, mode 1)
-    integer  :: ti, tj, i0, j0, i, j, ic, jc, k, ks, ke, m, l, hk, hx, hy
+    integer  :: ti, tj, i0, j0, i, j, ic, jc, k, ks, ke, m, l, hk, ex, ey
     integer  :: ga1, ga2, gb1, gb2, gf1, gi, gd1, ge, gxh, gyh
     logical  :: act, fused, xa2, ya2
     real(rp) :: qa1, qa2, qa3, qa4, qu1, qv1, qh, qn, qp, qo, ro
@@ -406,7 +406,7 @@ contains
     ! tile entries of this thread: sw (ti-3, tj-HY) [+TX if xa2] x [+TY if ya2];
     ! su (ti-2, tj) and sv (ti, tj-2) from u, v of the planes k-1..k+2 in registers; the rest of su and sv
     ! (hk = 1: sv rows TY-1..TY+1, threads tj <= 3; hk = 2: su columns TX-1..TX+1, the next 3*TY threads)
-    ! with one more register set (hx, hy: its entry)
+    ! with one more register set (ex, ey: its entry; not hx, hy: Fortran names are case-insensitive and HY is the tile halo)
     xa2 = (ti-3+TX <= TX+3); ya2 = (tj-HY+TY <= TY+HY)
     ga1 = min(i0+ti-3, nxl+ng); ga2 = min(i0+ti-3+TX, nxl+ng)
     gb1 = min(j0+tj-HY, jhi);   gb2 = min(j0+tj-HY+TY, jhi)
@@ -414,12 +414,12 @@ contains
     gd1 = min(j0+tj-2, jhi)
     gi  = min(i0+ti, nxl+ng);   ge  = min(j0+tj, jhi)
     l = ti + (tj-1)*TX
-    hk = 0; hx = 1; hy = 1; gxh = gi; gyh = ge
+    hk = 0; ex = 1; ey = 1; gxh = gi; gyh = ge
     if (l <= 3*TX) then
-      hk = 1; hx = ti; hy = tj-2+TY; gxh = gi; gyh = min(j0+hy, jhi)
+      hk = 1; ex = ti; ey = tj-2+TY; gxh = gi; gyh = min(j0+ey, jhi)
     else if (l <= 3*TX+3*TY) then
-      hk = 2; hx = TX-1 + (l-3*TX-1)/TY; hy = mod(l-3*TX-1, TY) + 1
-      gxh = min(i0+hx, nxl+ng); gyh = min(j0+hy, jhi)
+      hk = 2; ex = TX-1 + (l-3*TX-1)/TY; ey = mod(l-3*TX-1, TY) + 1
+      gxh = min(i0+ex, nxl+ng); gyh = min(j0+ey, jhi)
     end if
     qa2 = 0; qa3 = 0; qa4 = 0; qh = 0; qp = 0; qo = 0
     h10 = 0; h1p = 0; h1q = 0
@@ -472,9 +472,9 @@ contains
       if (hk > 0) then
         h1m = h10; h10 = h1p; h1p = h1q; h1q = qh
         if (hk == 1) then
-          sv(hx,hy) = b1*(h10+h1p) - b3*(h1m+h1q)
+          sv(ex,ey) = b1*(h10+h1p) - b3*(h1m+h1q)
         else
-          su(hx,hy) = b1*(h10+h1p) - b3*(h1m+h1q)
+          su(ex,ey) = b1*(h10+h1p) - b3*(h1m+h1q)
         end if
       end if
       wm3 = wm2; wm2 = wm1; wm1 = w0; w0 = wp1; wp1 = wp2; wp2 = wp3; wp3 = qn

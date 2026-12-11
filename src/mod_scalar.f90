@@ -27,8 +27,9 @@ module mod_scalar
   implicit none
   private
   public :: update_bcs_s, scalar_rhs
-  ! scal_cuf: the result of the CUDA kernel is compared once (first call) with that of the OpenACC code
-  logical :: scuf_checked = .false., scuf_ref = .false.
+  ! scal_cuf: the result of the CUDA kernel is compared once per mode (first call) with that of the OpenACC
+  ! code; if they differ, the OpenACC kernel is used from then on (see check_scuf)
+  logical :: scuf_checked(0:1) = .false., scuf_ref = .false.
   real(rp), allocatable :: scuf_rs(:,:,:), scuf_rso(:,:,:)
 contains
   !
@@ -87,7 +88,7 @@ contains
 #ifdef _CUF
       ! CUDA Fortran kernel of mod_cuf (shared-memory tiling; test). First call: reference result
       ! of the OpenACC code (this routine) into scuf_rs/scuf_rso, compared with the CUDA result.
-      if (.not. scuf_checked) then
+      if (.not. scuf_checked(mode)) then
         allocate(scuf_rs, mold=rs); allocate(scuf_rso, mold=rs)
         !$acc enter data create(scuf_rs, scuf_rso)
         call copy3(rso, scuf_rso)
@@ -100,7 +101,7 @@ contains
       call scal_cuf_run(u, v, w, s, rs, rso, hc, tab, tabbc, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
                         idx, idz, idx2, idz2, kappa, qc, qu, vb, vt, yvis, gdt, zdt, cexp, ctot)
       !$acc end host_data
-      if (.not. scuf_checked) call check_scuf(mode, rs, rso)
+      if (.not. scuf_checked(mode)) call check_scuf(mode, rs, rso)
 #endif
       return
     end if
@@ -141,20 +142,29 @@ contains
   end subroutine scalar_rhs
 #ifdef _CUF
   !
-  ! scal_cuf, first call: result of the CUDA kernel (rs, and rso in the fused mode 1) against the
-  ! OpenACC reference; max |difference| / max |value| of rank 0 to standard output
+  ! scal_cuf, first call of each mode: result of the CUDA kernel (rs, and rso in the fused mode 1) against
+  ! the OpenACC reference; max |difference| and max |value| over all ranks to standard output. Any
+  ! difference (the kernel is bit-identical): the reference result is kept and scal_cuf switched off.
   subroutine check_scuf(mode, rs, rso)
     integer,  intent(in) :: mode
-    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: rs, rso
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: rs, rso
     real(rp) :: d1, m1, d2, m2
-    scuf_checked = .true.
-    call max_diff(rs, scuf_rs, d1, m1)
-    call max_diff(rso, scuf_rso, d2, m2)
+    scuf_checked(mode) = .true.
+    call max_diff(rs, scuf_rs, d1, m1, global=.true.)
+    d2 = 0; m2 = 0
+    if (mode == 1) call max_diff(rso, scuf_rso, d2, m2, global=.true.)     ! (mode 0: rso may be rs)
     if (myid == 0) then
-      write(*,'(a,i0,a,es10.3,a,es10.3)') ' scal_cuf check (rank 0, mode ', mode, '): rs:  max |CUDA - OpenACC| =', &
+      write(*,'(a,i0,a,es10.3,a,es10.3)') ' scal_cuf check (all ranks, mode ', mode, '): rs:  max |CUDA - OpenACC| =', &
         d1, ', max |rs| =', m1
-      if (mode == 1) write(*,'(a,es10.3,a,es10.3)') '                               rso: max |CUDA - OpenACC| =', &
+      if (mode == 1) write(*,'(a,es10.3,a,es10.3)') '                                  rso: max |CUDA - OpenACC| =', &
         d2, ', max |rso| =', m2
+    end if
+    if (d1 > 0 .or. d2 > 0) then
+      call copy3(scuf_rs, rs)
+      if (mode == 1) call copy3(scuf_rso, rso)
+      scal_cuf = .false.
+      if (myid == 0) write(*,'(a)') ' WARNING: scal_cuf: the CUDA kernel differs from the OpenACC kernel; '// &
+        'the OpenACC result is used, and the OpenACC kernel from now on'
     end if
     !$acc exit data delete(scuf_rs, scuf_rso)
     deallocate(scuf_rs, scuf_rso)
