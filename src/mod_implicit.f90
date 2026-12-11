@@ -101,31 +101,84 @@ contains
   end subroutine helmholtz_y
   !
   ! out of place: (I - c*A) xo = fi for rows ja..jz (v: right-hand side in rv, solution into v)
+  ! Each thread solves one (x,z) column row by row. The loads of the next four rows (f/g: forward
+  ! sweep fi, backward sweep xo) are issued before the current four rows are computed, so that every
+  ! thread has four to eight loads in flight instead of one: the sweeps are latency bound otherwise.
+  ! The arithmetic is that of the plain row loop (same operations, same order: bit-identical results).
   subroutine helmholtz_oop(fi, xo, a, la, lb, ja, jz, c)
     integer,  intent(in) :: la, lb, ja, jz
     real(rp), intent(in)    :: fi(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), intent(inout) :: xo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), intent(in) :: a(-nbmax:nbmax, la:lb), c
-    real(rp) :: x, x1, x2, x3, x4
-    integer  :: i, j, k, nxl_, nzl_
+    real(rp) :: x, x1, x2, x3, x4, f0, f1, f2, f3, g0, g1, g2, g3
+    integer  :: i, j, jb, k, nxl_, nzl_
     nxl_ = nxl; nzl_ = nzl
     call factor(a, la, lb, ja, jz, c)
-    !$acc parallel loop gang vector collapse(2) default(present) private(x, x1, x2, x3, x4)
+    !$acc parallel loop gang vector collapse(2) default(present) &
+    !$acc private(x, x1, x2, x3, x4, f0, f1, f2, f3, g0, g1, g2, g3)
     do k = 1, nzl_
       do i = 1, nxl_
         x1 = 0; x2 = 0; x3 = 0; x4 = 0
+        f0 = fi(i,ja,k);            f1 = fi(i,min(ja+1,jz),k)
+        f2 = fi(i,min(ja+2,jz),k);  f3 = fi(i,min(ja+3,jz),k)
         !$acc loop seq
-        do j = ja, jz
-          x = (fi(i,j,k) - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+        do jb = ja, jz, 4
+          g0 = fi(i,min(jb+4,jz),k);  g1 = fi(i,min(jb+5,jz),k)
+          g2 = fi(i,min(jb+6,jz),k);  g3 = fi(i,min(jb+7,jz),k)
+          j = jb
+          x = (f0 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
           xo(i,j,k) = x
           x4 = x3; x3 = x2; x2 = x1; x1 = x
+          if (jb+1 <= jz) then
+            j = jb+1
+            x = (f1 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+            xo(i,j,k) = x
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+          end if
+          if (jb+2 <= jz) then
+            j = jb+2
+            x = (f2 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+            xo(i,j,k) = x
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+          end if
+          if (jb+3 <= jz) then
+            j = jb+3
+            x = (f3 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+            xo(i,j,k) = x
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+          end if
+          f0 = g0; f1 = g1; f2 = g2; f3 = g3
         end do
         x1 = 0; x2 = 0; x3 = 0; x4 = 0
+        f0 = xo(i,jz,k);            f1 = xo(i,max(jz-1,ja),k)
+        f2 = xo(i,max(jz-2,ja),k);  f3 = xo(i,max(jz-3,ja),k)
         !$acc loop seq
-        do j = jz, ja, -1
-          x = xo(i,j,k) - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+        do jb = jz, ja, -4
+          g0 = xo(i,max(jb-4,ja),k);  g1 = xo(i,max(jb-5,ja),k)
+          g2 = xo(i,max(jb-6,ja),k);  g3 = xo(i,max(jb-7,ja),k)
+          j = jb
+          x = f0 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
           xo(i,j,k) = x
           x4 = x3; x3 = x2; x2 = x1; x1 = x
+          if (jb-1 >= ja) then
+            j = jb-1
+            x = f1 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+            xo(i,j,k) = x
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+          end if
+          if (jb-2 >= ja) then
+            j = jb-2
+            x = f2 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+            xo(i,j,k) = x
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+          end if
+          if (jb-3 >= ja) then
+            j = jb-3
+            x = f3 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+            xo(i,j,k) = x
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+          end if
+          f0 = g0; f1 = g1; f2 = g2; f3 = g3
         end do
       end do
     end do
@@ -138,30 +191,102 @@ contains
     real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: xo, yo
     real(rp), intent(in) :: a(-nbmax:nbmax, la:lb), c
     real(rp) :: x, x1, x2, x3, x4, y, y1, y2, y3, y4
-    integer  :: i, j, k, nxl_, nzl_
+    real(rp) :: f0, f1, f2, f3, g0, g1, g2, g3, e0, e1, e2, e3, h0, h1, h2, h3
+    integer  :: i, j, jb, k, nxl_, nzl_
     nxl_ = nxl; nzl_ = nzl
     call factor(a, la, lb, ja, jz, c)
     !$acc parallel loop gang vector collapse(2) default(present) &
-    !$acc private(x, x1, x2, x3, x4, y, y1, y2, y3, y4)
+    !$acc private(x, x1, x2, x3, x4, y, y1, y2, y3, y4, f0, f1, f2, f3, g0, g1, g2, g3) &
+    !$acc private(e0, e1, e2, e3, h0, h1, h2, h3)
     do k = 1, nzl_
       do i = 1, nxl_
         x1 = 0; x2 = 0; x3 = 0; x4 = 0; y1 = 0; y2 = 0; y3 = 0; y4 = 0
+        f0 = fi(i,ja,k);            f1 = fi(i,min(ja+1,jz),k)
+        f2 = fi(i,min(ja+2,jz),k);  f3 = fi(i,min(ja+3,jz),k)
+        e0 = gi(i,ja,k);            e1 = gi(i,min(ja+1,jz),k)
+        e2 = gi(i,min(ja+2,jz),k);  e3 = gi(i,min(ja+3,jz),k)
         !$acc loop seq
-        do j = ja, jz
-          x = (fi(i,j,k) - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
-          y = (gi(i,j,k) - ft(-1,j)*y1 - ft(-2,j)*y2 - ft(-3,j)*y3 - ft(-4,j)*y4)*ft(0,j)
+        do jb = ja, jz, 4
+          g0 = fi(i,min(jb+4,jz),k);  g1 = fi(i,min(jb+5,jz),k)
+          g2 = fi(i,min(jb+6,jz),k);  g3 = fi(i,min(jb+7,jz),k)
+          h0 = gi(i,min(jb+4,jz),k);  h1 = gi(i,min(jb+5,jz),k)
+          h2 = gi(i,min(jb+6,jz),k);  h3 = gi(i,min(jb+7,jz),k)
+          j = jb
+          x = (f0 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+          y = (e0 - ft(-1,j)*y1 - ft(-2,j)*y2 - ft(-3,j)*y3 - ft(-4,j)*y4)*ft(0,j)
           xo(i,j,k) = x; yo(i,j,k) = y
           x4 = x3; x3 = x2; x2 = x1; x1 = x
           y4 = y3; y3 = y2; y2 = y1; y1 = y
+          if (jb+1 <= jz) then
+            j = jb+1
+            x = (f1 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+            y = (e1 - ft(-1,j)*y1 - ft(-2,j)*y2 - ft(-3,j)*y3 - ft(-4,j)*y4)*ft(0,j)
+            xo(i,j,k) = x; yo(i,j,k) = y
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+            y4 = y3; y3 = y2; y2 = y1; y1 = y
+          end if
+          if (jb+2 <= jz) then
+            j = jb+2
+            x = (f2 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+            y = (e2 - ft(-1,j)*y1 - ft(-2,j)*y2 - ft(-3,j)*y3 - ft(-4,j)*y4)*ft(0,j)
+            xo(i,j,k) = x; yo(i,j,k) = y
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+            y4 = y3; y3 = y2; y2 = y1; y1 = y
+          end if
+          if (jb+3 <= jz) then
+            j = jb+3
+            x = (f3 - ft(-1,j)*x1 - ft(-2,j)*x2 - ft(-3,j)*x3 - ft(-4,j)*x4)*ft(0,j)
+            y = (e3 - ft(-1,j)*y1 - ft(-2,j)*y2 - ft(-3,j)*y3 - ft(-4,j)*y4)*ft(0,j)
+            xo(i,j,k) = x; yo(i,j,k) = y
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+            y4 = y3; y3 = y2; y2 = y1; y1 = y
+          end if
+          f0 = g0; f1 = g1; f2 = g2; f3 = g3
+          e0 = h0; e1 = h1; e2 = h2; e3 = h3
         end do
         x1 = 0; x2 = 0; x3 = 0; x4 = 0; y1 = 0; y2 = 0; y3 = 0; y4 = 0
+        f0 = xo(i,jz,k);            f1 = xo(i,max(jz-1,ja),k)
+        f2 = xo(i,max(jz-2,ja),k);  f3 = xo(i,max(jz-3,ja),k)
+        e0 = yo(i,jz,k);            e1 = yo(i,max(jz-1,ja),k)
+        e2 = yo(i,max(jz-2,ja),k);  e3 = yo(i,max(jz-3,ja),k)
         !$acc loop seq
-        do j = jz, ja, -1
-          x = xo(i,j,k) - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
-          y = yo(i,j,k) - ft(1,j)*y1 - ft(2,j)*y2 - ft(3,j)*y3 - ft(4,j)*y4
+        do jb = jz, ja, -4
+          g0 = xo(i,max(jb-4,ja),k);  g1 = xo(i,max(jb-5,ja),k)
+          g2 = xo(i,max(jb-6,ja),k);  g3 = xo(i,max(jb-7,ja),k)
+          h0 = yo(i,max(jb-4,ja),k);  h1 = yo(i,max(jb-5,ja),k)
+          h2 = yo(i,max(jb-6,ja),k);  h3 = yo(i,max(jb-7,ja),k)
+          j = jb
+          x = f0 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+          y = e0 - ft(1,j)*y1 - ft(2,j)*y2 - ft(3,j)*y3 - ft(4,j)*y4
           xo(i,j,k) = x; yo(i,j,k) = y
           x4 = x3; x3 = x2; x2 = x1; x1 = x
           y4 = y3; y3 = y2; y2 = y1; y1 = y
+          if (jb-1 >= ja) then
+            j = jb-1
+            x = f1 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+            y = e1 - ft(1,j)*y1 - ft(2,j)*y2 - ft(3,j)*y3 - ft(4,j)*y4
+            xo(i,j,k) = x; yo(i,j,k) = y
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+            y4 = y3; y3 = y2; y2 = y1; y1 = y
+          end if
+          if (jb-2 >= ja) then
+            j = jb-2
+            x = f2 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+            y = e2 - ft(1,j)*y1 - ft(2,j)*y2 - ft(3,j)*y3 - ft(4,j)*y4
+            xo(i,j,k) = x; yo(i,j,k) = y
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+            y4 = y3; y3 = y2; y2 = y1; y1 = y
+          end if
+          if (jb-3 >= ja) then
+            j = jb-3
+            x = f3 - ft(1,j)*x1 - ft(2,j)*x2 - ft(3,j)*x3 - ft(4,j)*x4
+            y = e3 - ft(1,j)*y1 - ft(2,j)*y2 - ft(3,j)*y3 - ft(4,j)*y4
+            xo(i,j,k) = x; yo(i,j,k) = y
+            x4 = x3; x3 = x2; x2 = x1; x1 = x
+            y4 = y3; y3 = y2; y2 = y1; y1 = y
+          end if
+          f0 = g0; f1 = g1; f2 = g2; f3 = g3
+          e0 = h0; e1 = h1; e2 = h2; e3 = h3
         end do
       end do
     end do

@@ -40,7 +40,7 @@ module mod_rhs
 #endif
   implicit none
   private
-  public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
+  public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, correct_vel_inc, add_buoyancy
   public :: copy3, max_diff       ! also for the scal_cuf check of mod_scalar
   ! mom_cuf: the results of the CUDA kernels are compared once per mode (first call) with those of the
   ! OpenACC code; an equation whose results differ goes back to the OpenACC kernel (see check_cuf)
@@ -617,4 +617,73 @@ contains
       end do
     end do
   end subroutine correct_vel
+  !
+  !---------------------------------------------------------------------
+  ! incremental projection step: u = u - fac*grad(phi) + du and p = p + phi (phi with x/z halos)
+  ! One thread per (x,z) column marches in y with phi(j-4..j+4) in registers: each phi is loaded once
+  ! for the y-gradient (instead of nine times), and p is updated in the same pass. The x/z halos of p
+  ! are updated from those of phi: p and phi had consistent halos, so the result is the one of a halo
+  ! exchange of p (bit for bit), and the exchange is not needed. Same arithmetic as correct_vel.
+  !---------------------------------------------------------------------
+  subroutine correct_vel_inc(u, v, w, p, phi, gpt, dx, dz, fac, du)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, p
+    real(rp), intent(in) :: phi(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), intent(in) :: gpt(-nbmax:nbmax,0:ny), dx, dz, fac
+    real(rp), intent(in), optional :: du
+    integer  :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: fx, fz, s, sh, qm4, qm3, qm2, qm1, q0, qp1, qp2, qp3, qp4
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    if (nbmax /= 4 .or. ngy < 4) call abort_run('correct_vel_inc assumes nbmax = 4 and ngy >= 4')
+    fx = fac/dx; fz = fac/dz
+    sh = 0._rp
+    if (present(du)) sh = du
+    !$acc parallel loop gang vector collapse(2) default(present) &
+    !$acc private(s, qm4, qm3, qm2, qm1, q0, qp1, qp2, qp3, qp4)
+    do k = 1, nzl_
+      do i = 1, nxl_
+        qm4 = phi(i,-3,k); qm3 = phi(i,-2,k); qm2 = phi(i,-1,k); qm1 = phi(i,0,k); q0 = phi(i,1,k)
+        qp1 = phi(i,2,k);  qp2 = phi(i,3,k);  qp3 = phi(i,4,k);  qp4 = phi(i,5,k)
+        !$acc loop seq
+        do j = 1, ny_
+          u(i,j,k) = (u(i,j,k) - fx*(a1*(phi(i+1,j,k)-q0) - a3*(phi(i+2,j,k)-phi(i-1,j,k)))) + sh
+          w(i,j,k) = w(i,j,k) - fz*(a1*(phi(i,j,k+1)-q0) - a3*(phi(i,j,k+2)-phi(i,j,k-1)))
+          if (j < ny_) then
+            s = 0._rp
+            s = s + gpt(-4,j)*qm4
+            s = s + gpt(-3,j)*qm3
+            s = s + gpt(-2,j)*qm2
+            s = s + gpt(-1,j)*qm1
+            s = s + gpt( 0,j)*q0
+            s = s + gpt( 1,j)*qp1
+            s = s + gpt( 2,j)*qp2
+            s = s + gpt( 3,j)*qp3
+            s = s + gpt( 4,j)*qp4
+            v(i,j,k) = v(i,j,k) - fac*s
+          end if
+          p(i,j,k) = p(i,j,k) + q0
+          qm4 = qm3; qm3 = qm2; qm2 = qm1; qm1 = q0; q0 = qp1; qp1 = qp2; qp2 = qp3; qp3 = qp4
+          qp4 = phi(i,min(j+5,ny_+ngy),k)
+        end do
+      end do
+    end do
+    ! x/z halos of p (rows 1..ny; the y ghost rows of p are not changed by the projection)
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, ng
+          p(i-ng,  j, k) = p(i-ng,  j, k) + phi(i-ng,  j, k)
+          p(nxl_+i, j, k) = p(nxl_+i, j, k) + phi(nxl_+i, j, k)
+        end do
+      end do
+    end do
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, ng
+      do j = 1, ny_
+        do i = 1-ng, nxl_+ng
+          p(i, j, k-ng)   = p(i, j, k-ng)   + phi(i, j, k-ng)
+          p(i, j, nzl_+k) = p(i, j, nzl_+k) + phi(i, j, nzl_+k)
+        end do
+      end do
+    end do
+  end subroutine correct_vel_inc
 end module mod_rhs

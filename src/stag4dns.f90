@@ -79,6 +79,7 @@ program stag4dns
   time = 0; istep0 = 0; dtc = dt
   if (trim(init_type) == 'restart') then
     call restart_read(restart_file, time, istep0, dtc, u, v, w, p, sc, nscal, nsf)
+    call halo_xz(p)   ! the file holds the interior only: the first pressure gradient needs the halos
     if (myid == 0) write(*,'(a,a,a,i0,a,es14.6)') ' restart from ', trim(restart_file), ', step ', istep0, &
                                                   ', time ', time
     if (reset_time) then
@@ -393,12 +394,12 @@ contains
       do j = 1, ny_
         do i = 1, nxl_
           ru(i,j,k) = py(i,j,k)
-          p(i,j,k)  = p(i,j,k) + py(i,j,k)
         end do
       end do
     end do
-    call halo_xz2(ru, p)
-    call correct_vel(u, v, w, ru, gpt, dx, dz, fac, du)
+    call halo_xz(ru)
+    ! u = u* - fac*grad(phi) and p = p + phi in one pass, halos of p included (no halo exchange of p)
+    call correct_vel_inc(u, v, w, p, ru, gpt, dx, dz, fac, du)
     call toc('proj:correct')
   end subroutine project_incremental
   !

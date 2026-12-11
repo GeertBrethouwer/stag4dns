@@ -240,7 +240,7 @@ fi
 # ---- compiler information of the kernels
 {
 echo; echo "==================== 4. compiler (-Minfo=accel) of the main routines ===================="
-awk '/^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
+awk '/^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|correct_vel_inc|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|correct_vel_inc|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
 } >> $SUM
 
 # ---- 5. variants of the momentum kernels: register limit x loop order (Nsight Compute, metrics only)
