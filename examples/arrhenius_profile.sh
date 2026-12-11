@@ -29,7 +29,8 @@
 #               NSTEP_TR steps each; with CUF also mom_cuf=.true.
 #   NSCAL       numbers of scalars to time in section 9 (default "2"; "" = none; scalars not in the restart
 #               are initialised from sinit of input.nml), NSTEP_TR steps each, plus Nsight Compute of the
-#               scalar kernels with the last value
+#               scalar kernels with the last value; with CUF also with scal_cuf=.true. (CUDA Fortran
+#               kernel of the scalar right-hand side)
 #   CUF         1 (default): also build with make ... CUF=1 (CUDA Fortran kernel of the convective term of
 #               the u-equation, mod_cuf.F90, switch mom_cuf); if that build fails, its variants are skipped
 #   NCCL_TUNE   NCCL settings to time in section 8 (environment of the ranks; items of several variables
@@ -89,7 +90,7 @@ mkdir -p $OUT/bin
 # CUDA Fortran test build (CUF=1) first; a failure only drops the mom_cuf variants
 XC=; CUFMSG="CUF build: not requested (CUF=$CUF)"
 if [ "$CUF" = 1 ]; then
-  touch $S4/src/mod_rhs.f90 $S4/src/mod_param.f90
+  touch $S4/src/mod_rhs.f90 $S4/src/mod_param.f90 $S4/src/mod_scalar.f90
   if (cd $S4 && make -j 1 CONFIG=configs/arrhenius.mk CUF=1) > $OUT/build_cuf.log 2>&1; then
     cp $S4/stag4dns $OUT/bin/stag4dns_cuf; XC=$OUT/bin/stag4dns_cuf; CUFMSG="CUF build: ok"
   else
@@ -151,7 +152,7 @@ echo "stag4dns $(cd $S4 && git log -1 --format='%h %s' 2>/dev/null)"
 echo "run directory $RUN"
 nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,clocks.max.mem --format=csv,noheader | head -1
 echo "$CUFMSG"
-[ -n "$XC" ] && grep -E 'mom_u_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
+[ -n "$XC" ] && grep -E 'mom_u_kernel|scal_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
 } > $SUM
 
 # ---- 1. Nsight Systems: NSTEP_NSYS steps, kernel time summary of rank 0
@@ -385,24 +386,38 @@ if [ -n "$NSCAL" ]; then
   printf '%-6s %12s %12s %12s %12s\n' nscal "s/step" "scalars" "rhs" "implicit_y"
   } >> $SUM
   for n in $NSCAL; do
-    V=$OUT/scal_$n; mkdir -p $V/data; cd $V
-    mknml $V $NSTEP_TR
-    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
-    echo "== nscal=$n"
-    srun --mpi=pmix env $NCCL_TASK_ENV $X > run.log 2>&1
-    echo "  exit code $?; $V/run.log"
-    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
-    sc=$(awk '$1=="scalars"{print $6}' run.log | tail -1)
-    rh=$(awk '$1=="rhs"{print $6}' run.log | tail -1)
-    iy=$(awk '$1=="implicit_y"{print $6}' run.log | tail -1)
-    printf '%-6s %12s %12s %12s %12s\n' $n "${st:-failed}" "$sc" "$rh" "$iy" >> $SUM
+    for c in acc cuf; do
+      [ $c = cuf ] && [ -z "$XC" ] && continue
+      V=$OUT/scal_$n; B=$X; lab=$n
+      [ $c = cuf ] && { V=$OUT/scal_${n}_cuf; B=$XC; lab="$n,cuf"; }
+      mkdir -p $V/data; cd $V
+      mknml $V $NSTEP_TR
+      python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
+      [ $c = cuf ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true.
+      echo "== nscal=$n ($c)"
+      srun --mpi=pmix env $NCCL_TASK_ENV $B > run.log 2>&1
+      echo "  exit code $?; $V/run.log"
+      st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+      sc=$(awk '$1=="scalars"{print $6}' run.log | tail -1)
+      rh=$(awk '$1=="rhs"{print $6}' run.log | tail -1)
+      iy=$(awk '$1=="implicit_y"{print $6}' run.log | tail -1)
+      printf '%-6s %12s %12s %12s %12s\n' $lab "${st:-failed}" "$sc" "$rh" "$iy" >> $SUM
+    done
   done
   {
-  echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.)"
+  echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.;"
+  echo " n,cuf: CUF=1 build with scal_cuf=.true.)"
   for n in $NSCAL; do
     echo "---- timers, nscal=$n"
     sed -n '/^ name /,/^ ----/p' $OUT/scal_$n/run.log | grep -v '^ ----'
     grep -E 'scalar .* not in the restart' $OUT/scal_$n/run.log | head -2
+    if [ -f $OUT/scal_${n}_cuf/run.log ]; then
+      echo "---- timers, nscal=$n, scal_cuf=.true."
+      sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_cuf/run.log | grep -v '^ ----'
+      echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_cuf/run.log | tail -1)"
+      echo "  same step, OpenACC: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_$n/run.log | tail -1)"
+      grep -E -A1 'scal_cuf check|scal_cuf_run' $OUT/scal_${n}_cuf/run.log | sed 's/^/  /'
+    fi
   done
   } >> $SUM
   if [ -n "$NCU" ]; then
@@ -426,6 +441,28 @@ if [ -n "$NSCAL" ]; then
       echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
     fi
     } >> $SUM
+    if [ -n "$XC" ]; then
+      V=$OUT/scal_ncu_cuf; mkdir -p $V/data; cd $V
+      mknml $V 1
+      python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n parallel:scal_cuf=.true.
+      export PROF="$NCU --set full --metrics $M -k regex:scal_kernel -c 8 --import-source no -f -o $V/rank0"
+      echo "== Nsight Compute, scal_kernel (scal_cuf), nscal=$n"
+      srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $XC > run.log 2>&1
+      echo "  exit code $?; $V/run.log"
+      {
+      echo; echo "---- CUDA Fortran scalar kernel scal_kernel (Nsight Compute, rank 0, nscal=$n, 8 launches)"
+      if [ -f rank0.ncu-rep ]; then
+        $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
+        python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
+        $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
+        python3 $S4/tools/ncu_stalls.py raw_all.csv scal_kernel $NPTS || echo "(stalls failed)"
+        $NCU -i rank0.ncu-rep --page details 2>&1 | grep -A200 'scal_kernel' | \
+          grep -E 'Registers Per Thread|Static Shared|Achieved Occupancy|Theoretical Occupancy' | head -4
+      else
+        echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
+      fi
+      } >> $SUM
+    fi
   fi
 fi
 

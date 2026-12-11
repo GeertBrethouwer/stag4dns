@@ -56,7 +56,7 @@ ifeq ($(strip $(GPU)),1)
   endif
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
-  # CUF=1: CUDA Fortran test kernel of mod_cuf.F90 (switch mom_cuf in &parallel)
+  # CUF=1: CUDA Fortran test kernels of mod_cuf.F90 (switches mom_cuf, scal_cuf in &parallel)
   ifeq ($(strip $(CUF)),1)
     DEFINES += -D_CUF
     CUFSRC  := src/mod_cuf.F90
@@ -138,7 +138,7 @@ $(BUILDDIR)/mod_cuf.o:      $(BUILDDIR)/mod_types.o
 $(BUILDDIR)/mod_rhs.o:      $(patsubst src/%.F90,$(BUILDDIR)/%.o,$(CUFSRC)) $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/mom_u.inc src/mom_v.inc src/mom_w.inc \
                              src/mom_u_c.inc src/mom_v_c.inc src/mom_w_c.inc src/mom_u_v.inc src/mom_v_v.inc src/mom_w_v.inc
 $(BUILDDIR)/mod_implicit.o: $(BUILDDIR)/mod_decomp.o
-$(BUILDDIR)/mod_scalar.o:   $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/scal_rhs.inc
+$(BUILDDIR)/mod_scalar.o:   $(BUILDDIR)/mod_rhs.o $(BUILDDIR)/mod_decomp.o $(BUILDDIR)/mod_timer.o src/scal_rhs.inc
 $(BUILDDIR)/mod_diag.o:     $(BUILDDIR)/mod_decomp.o
 $(BUILDDIR)/mod_stats.o:    $(BUILDDIR)/mod_grid.o
 $(BUILDDIR)/mod_io.o:       $(BUILDDIR)/mod_decomp.o

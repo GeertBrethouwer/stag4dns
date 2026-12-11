@@ -40,6 +40,7 @@ module mod_rhs
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_buoyancy
+  public :: copy3, max_diff       ! also for the scal_cuf check of mod_scalar
   ! mom_cuf: the result of the CUDA kernel is compared once (first call) with that of the OpenACC code
   logical :: cuf_checked = .false., cuf_ref = .false.
   real(rp), allocatable :: cuf_ru(:,:,:), cuf_ruo(:,:,:)
@@ -434,7 +435,7 @@ contains
     deallocate(cuf_ru, cuf_ruo)
   end subroutine check_cuf
   !
-  ! d = max |a - ar|, m = max |ar| over the interior points of the u-equation
+  ! d = max |a - ar|, m = max |ar| over the interior points 1..nxl, 1..ny, 1..nzl
   subroutine max_diff(a, ar, d, m)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ar
     real(rp), intent(out) :: d, m

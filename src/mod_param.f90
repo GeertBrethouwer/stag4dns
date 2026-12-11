@@ -110,6 +110,9 @@ module mod_param
   ! stag4dns extension (test): the u-equation (whole right-hand side) by a CUDA Fortran kernel with
   ! shared-memory tiling (mod_cuf.F90; only in a GPU build with make ... CUF=1)
   logical :: mom_cuf = .false.
+  ! stag4dns extension (test): the scalar right-hand side (scalar_rhs) by a CUDA Fortran kernel
+  ! (mod_cuf.F90; only with CUF=1)
+  logical :: scal_cuf = .false.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
   ! (1 = in one piece, without overlap)
@@ -152,7 +155,8 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split, mom_cuf
+                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split, mom_cuf, &
+                        scal_cuf
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -190,6 +194,10 @@ contains
     if (mom_cuf) then
       if (myid == 0) write(*,'(a)') 'NOTE: mom_cuf = .true. needs a GPU build with CUF=1 (make ... CUF=1); ignored'
       mom_cuf = .false.
+    end if
+    if (scal_cuf) then
+      if (myid == 0) write(*,'(a)') 'NOTE: scal_cuf = .true. needs a GPU build with CUF=1 (make ... CUF=1); ignored'
+      scal_cuf = .false.
     end if
 #endif
     if (rk_stages == 4) then
@@ -254,6 +262,7 @@ contains
     end if
     if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
     if (mom_cuf) write(*,'(a)') '  u-equation: CUDA Fortran kernel of mod_cuf (mom_cuf)'
+    if (scal_cuf) write(*,'(a)') '  scalar right-hand side: CUDA Fortran kernel of mod_cuf (scal_cuf)'
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

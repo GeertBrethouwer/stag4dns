@@ -19,10 +19,17 @@ module mod_scalar
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk
+  use mod_param, only: zmarch, kchunk, scal_cuf
+#ifdef _CUF
+  use mod_cuf, only: scal_cuf_run
+  use mod_rhs, only: copy3, max_diff
+#endif
   implicit none
   private
   public :: update_bcs_s, scalar_rhs
+  ! scal_cuf: the result of the CUDA kernel is compared once (first call) with that of the OpenACC code
+  logical :: scuf_checked = .false., scuf_ref = .false.
+  real(rp), allocatable :: scuf_rs(:,:,:), scuf_rso(:,:,:)
 contains
   !
   subroutine update_bcs_s(s, bcb, bct, vb, vt, yc)
@@ -61,7 +68,7 @@ contains
 !     rs  <- s + gdt*N + zdt*rso + cexp*(Ly s)_interior + ctot*(wall terms),  rso <- N
 !   followed by helmholtz_oop(rs -> s, tab, cimp); cexp = (1-theta) beta dt kappa, ctot = beta dt kappa
 !   (wall data are known at both levels). In mode 0 rso is not referenced (rs may be passed for it).
-  subroutine scalar_rhs(mode, u, v, w, s, rs, rso, hc, tab, tabbc, dx, dz, kappa, qc, qu, vb, vt, yvis, &
+  recursive subroutine scalar_rhs(mode, u, v, w, s, rs, rso, hc, tab, tabbc, dx, dz, kappa, qc, qu, vb, vt, yvis, &
                         gdt, zdt, cexp, ctot)
     integer,  intent(in) :: mode
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, s
@@ -76,6 +83,27 @@ contains
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     kc = max(kchunk, 1); nkb = (nzl_ + kc - 1)/kc
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
+    if (scal_cuf .and. .not. scuf_ref) then
+#ifdef _CUF
+      ! CUDA Fortran kernel of mod_cuf (shared-memory tiling; test). First call: reference result
+      ! of the OpenACC code (this routine) into scuf_rs/scuf_rso, compared with the CUDA result.
+      if (.not. scuf_checked) then
+        allocate(scuf_rs, mold=rs); allocate(scuf_rso, mold=rs)
+        !$acc enter data create(scuf_rs, scuf_rso)
+        call copy3(rso, scuf_rso)
+        scuf_ref = .true.
+        call scalar_rhs(mode, u, v, w, s, scuf_rs, scuf_rso, hc, tab, tabbc, dx, dz, kappa, qc, qu, vb, vt, &
+                        yvis, gdt, zdt, cexp, ctot)
+        scuf_ref = .false.
+      end if
+      !$acc host_data use_device(u, v, w, s, rs, rso, hc, tab, tabbc)
+      call scal_cuf_run(u, v, w, s, rs, rso, hc, tab, tabbc, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
+                        idx, idz, idx2, idz2, kappa, qc, qu, vb, vt, yvis, gdt, zdt, cexp, ctot)
+      !$acc end host_data
+      if (.not. scuf_checked) call check_scuf(mode, rs, rso)
+#endif
+      return
+    end if
     ! loop order: zmarch (see mod_rhs); the loop body is in scal_rhs.inc
     if (kchunk > 1) then
       ! each thread steps through kchunk consecutive z points
@@ -111,4 +139,25 @@ contains
       end do
     end if
   end subroutine scalar_rhs
+#ifdef _CUF
+  !
+  ! scal_cuf, first call: result of the CUDA kernel (rs, and rso in the fused mode 1) against the
+  ! OpenACC reference; max |difference| / max |value| of rank 0 to standard output
+  subroutine check_scuf(mode, rs, rso)
+    integer,  intent(in) :: mode
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: rs, rso
+    real(rp) :: d1, m1, d2, m2
+    scuf_checked = .true.
+    call max_diff(rs, scuf_rs, d1, m1)
+    call max_diff(rso, scuf_rso, d2, m2)
+    if (myid == 0) then
+      write(*,'(a,i0,a,es10.3,a,es10.3)') ' scal_cuf check (rank 0, mode ', mode, '): rs:  max |CUDA - OpenACC| =', &
+        d1, ', max |rs| =', m1
+      if (mode == 1) write(*,'(a,es10.3,a,es10.3)') '                               rso: max |CUDA - OpenACC| =', &
+        d2, ', max |rso| =', m2
+    end if
+    !$acc exit data delete(scuf_rs, scuf_rso)
+    deallocate(scuf_rs, scuf_rso)
+  end subroutine check_scuf
+#endif
 end module mod_scalar
