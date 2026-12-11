@@ -22,9 +22,11 @@
 #   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
 #               "kchunk=16 kchunk=16,mom_cuf=.true."; kchunk=0 means
 #               zmarch=.false.; zmarch=.true. also possible; mom_split/mom_cuf=.false. unless given;
-#               items with mom_cuf run with the CUF=1 build, see CUF)
-#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default 'mom_core|mod_cuf', 6: u, v, w,
-#               or with mom_split the two kernels of each)
+#               items with mom_cuf run with the CUF=1 build, see CUF; mom_cuf_eqs (default uvw) chooses
+#               the equations done by the CUDA kernels)
+#   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default 'mom_core|mod_cuf', 9: u, v, w
+#               three times, or with mom_split the two kernels of each; with mom_cuf the first call
+#               also runs the OpenACC kernels once, as the reference of the check)
 #   MOM_SPLIT   values of mom_split (&parallel) to time in section 7 (default ".false."; "" = none);
 #               NSTEP_TR steps each; with CUF also mom_cuf=.true.
 #   NSCAL       numbers of scalars to time in section 9 (default "2"; "" = none; scalars not in the restart
@@ -66,7 +68,7 @@ NSCAL=${NSCAL-2}
 CUF=${CUF:-1}
 NCCL_TUNE=${NCCL_TUNE-}
 VAR_KERNELS=${VAR_KERNELS:-mom_core|mod_cuf}
-VAR_COUNT=${VAR_COUNT:-6}
+VAR_COUNT=${VAR_COUNT:-9}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
 
 # ---- environment as in arrhenius_job.sh (one node)
@@ -152,7 +154,7 @@ echo "stag4dns $(cd $S4 && git log -1 --format='%h %s' 2>/dev/null)"
 echo "run directory $RUN"
 nvidia-smi --query-gpu=name,memory.total,clocks.max.sm,clocks.max.mem --format=csv,noheader | head -1
 echo "$CUFMSG"
-[ -n "$XC" ] && grep -E 'mom_u_kernel|scal_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
+[ -n "$XC" ] && grep -E 'mom_._kernel|scal_kernel|mod_cuf' $OUT/build_cuf.log | grep -iE 'regist|spill|smem|shared' | head -5
 } > $SUM
 
 # ---- 1. Nsight Systems: NSTEP_NSYS steps, kernel time summary of rank 0
@@ -276,9 +278,13 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
       python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
       if [ $B = "$XC" ]; then
         $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
-        python3 $S4/tools/ncu_stalls.py raw_all.csv mom_u_kernel $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
-        $NCU -i rank0.ncu-rep --page details 2>&1 | grep -A200 'mom_u_kernel' | \
-          grep -E 'Registers Per Thread|Shared Memory Per Block|Static Shared|Achieved Occupancy|Theoretical Occupancy|Block Limit (Registers|Shared Mem)' | head -8
+        python3 $S4/tools/ncu_stalls.py raw_all.csv 'mod_cuf' $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
+        $NCU -i rank0.ncu-rep --page details > details.txt 2>&1
+        for kn in mom_u_kernel mom_v_kernel mom_w_kernel; do
+          grep -q $kn details.txt || continue
+          echo "  $kn:"
+          grep -A200 $kn details.txt | grep -E 'Registers Per Thread|Static Shared|Achieved Occupancy|Theoretical Occupancy|Local Memory' | head -5
+        done
       fi
     else
       echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
@@ -330,7 +336,7 @@ if [ -n "$MOM_SPLIT" ]; then
     printf '%-10s %12s %12s\n' $t "${st:-failed}" "$rh" >> $SUM
   done
   if [ -n "$XC" ]; then
-    # CUDA Fortran convective kernel of the u-equation (CUF=1 build)
+    # CUDA Fortran kernels of the momentum equations (CUF=1 build, mom_cuf_eqs = uvw)
     V=$OUT/split_cuf; mkdir -p $V/data; cd $V
     mknml $V $NSTEP_TR
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:mom_split=.false. parallel:mom_cuf=.true.
@@ -342,12 +348,12 @@ if [ -n "$MOM_SPLIT" ]; then
     printf '%-10s %12s %12s\n' mom_cuf "${st:-failed}" "$rh" >> $SUM
   fi
   {
-  echo "(rhs: s per step, average over the ranks; mom_cuf: CUF=1 build, mom_split=.false.)"
+  echo "(rhs: s per step, average over the ranks; mom_cuf: CUF=1 build, mom_split=.false., u, v, w by CUDA)"
   echo "last log line of each run (must agree up to round-off):"
   for t in $MOM_SPLIT; do echo "  mom_split=$t: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_${t//./}/run.log | tail -1)"; done
   if [ -n "$XC" ]; then
     echo "  mom_cuf:        $(grep -E '^ +step +[0-9]+ +t = ' $OUT/split_cuf/run.log | tail -1)"
-    grep -E -A1 'mom_cuf check|mom_u_cuf' $OUT/split_cuf/run.log | sed 's/^/  /'
+    grep -E 'mom_cuf check|mom_._cuf' $OUT/split_cuf/run.log | sed 's/^/  /'
   fi
   } >> $SUM
 fi
@@ -386,14 +392,17 @@ if [ -n "$NSCAL" ]; then
   printf '%-6s %12s %12s %12s %12s\n' nscal "s/step" "scalars" "rhs" "implicit_y"
   } >> $SUM
   for n in $NSCAL; do
-    for c in acc cuf; do
-      [ $c = cuf ] && [ -z "$XC" ] && continue
+    for c in acc cuf all; do
+      [ $c != acc ] && [ -z "$XC" ] && continue
       V=$OUT/scal_$n; B=$X; lab=$n
       [ $c = cuf ] && { V=$OUT/scal_${n}_cuf; B=$XC; lab="$n,cuf"; }
+      [ $c = all ] && { V=$OUT/scal_${n}_all; B=$XC; lab="$n,all"; }
       mkdir -p $V/data; cd $V
       mknml $V $NSTEP_TR
       python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
       [ $c = cuf ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true.
+      [ $c = all ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
+                        parallel:mom_cuf=.true. parallel:mom_split=.false.
       echo "== nscal=$n ($c)"
       srun --mpi=pmix env $NCCL_TASK_ENV $B > run.log 2>&1
       echo "  exit code $?; $V/run.log"
@@ -406,7 +415,7 @@ if [ -n "$NSCAL" ]; then
   done
   {
   echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.;"
-  echo " n,cuf: CUF=1 build with scal_cuf=.true.)"
+  echo " n,cuf: CUF=1 build with scal_cuf=.true.; n,all: also mom_cuf=.true., all CUDA kernels)"
   for n in $NSCAL; do
     echo "---- timers, nscal=$n"
     sed -n '/^ name /,/^ ----/p' $OUT/scal_$n/run.log | grep -v '^ ----'
@@ -417,6 +426,12 @@ if [ -n "$NSCAL" ]; then
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_cuf/run.log | tail -1)"
       echo "  same step, OpenACC: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_$n/run.log | tail -1)"
       grep -E -A1 'scal_cuf check|scal_cuf_run' $OUT/scal_${n}_cuf/run.log | sed 's/^/  /'
+    fi
+    if [ -f $OUT/scal_${n}_all/run.log ]; then
+      echo "---- timers, nscal=$n, mom_cuf=.true., scal_cuf=.true."
+      sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_all/run.log | grep -v '^ ----'
+      echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_all/run.log | tail -1)"
+      grep -E 'cuf check|_cuf: launch|scal_cuf_run' $OUT/scal_${n}_all/run.log | sed 's/^/  /'
     fi
   done
   } >> $SUM

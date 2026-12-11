@@ -33,9 +33,9 @@ module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf
+  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs
 #ifdef _CUF
-  use mod_cuf, only: mom_u_cuf
+  use mod_cuf, only: mom_u_cuf, mom_v_cuf, mom_w_cuf
 #endif
   implicit none
   private
@@ -43,7 +43,7 @@ module mod_rhs
   public :: copy3, max_diff       ! also for the scal_cuf check of mod_scalar
   ! mom_cuf: the result of the CUDA kernel is compared once (first call) with that of the OpenACC code
   logical :: cuf_checked = .false., cuf_ref = .false.
-  real(rp), allocatable :: cuf_ru(:,:,:), cuf_ruo(:,:,:)
+  real(rp), allocatable, dimension(:,:,:) :: cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo
 contains
   !
   subroutine update_bcs(u, v, w, uwb, uwt)
@@ -123,33 +123,38 @@ contains
     integer  :: i, j, k, m, nxl_, nzl_, ny_
     real(rp) :: idx, idz, idx2, idz2, cx, cy, cz, vl, vb, lap, rn, gp, pgx, pgz
     real(rp) :: fm3, fm1, fp1, fp3, cnv
-    logical  :: fused
+    logical  :: fused, cu, cv, cw
     integer  :: kb, kc, nkb
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     kc = max(kchunk, 1); nkb = (nzl_ + kc - 1)/kc
     idx = 1/dx; idz = 1/dz; idx2 = idx**2; idz2 = idz**2
     pgx = pfac/dx; pgz = pfac/dz; fused = (mode == 1)
     !
-    !=========================== u-equation (x-face i, y-centre j, z-centre k)
+    ! mom_cuf: the equations of mom_cuf_eqs by the CUDA Fortran kernels of mod_cuf (shared-memory
+    ! tiling; test). First call: reference result of the OpenACC code (this routine, all equations)
+    ! into cuf_r*, compared with the CUDA results at the end.
+    cu = .false.; cv = .false.; cw = .false.
     if (mom_cuf .and. .not. cuf_ref) then
-#ifdef _CUF
-      ! whole u-equation by the CUDA Fortran kernel of mod_cuf (shared-memory tiling; test).
-      ! First call: reference result of the OpenACC code (this routine, u-equation only) into
-      ! cuf_ru/cuf_ruo, compared with the CUDA result below.
+      cu = index(mom_cuf_eqs, 'u') > 0; cv = index(mom_cuf_eqs, 'v') > 0; cw = index(mom_cuf_eqs, 'w') > 0
       if (.not. cuf_checked) then
-        allocate(cuf_ru, mold=ru); allocate(cuf_ruo, mold=ru)
-        !$acc enter data create(cuf_ru, cuf_ruo)
-        call copy3(ruo, cuf_ruo)
+        allocate(cuf_ru, mold=ru); allocate(cuf_rv, mold=ru); allocate(cuf_rw, mold=ru)
+        allocate(cuf_ruo, mold=ru); allocate(cuf_rvo, mold=ru); allocate(cuf_rwo, mold=ru)
+        !$acc enter data create(cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo)
+        call copy3(ruo, cuf_ruo); call copy3(rvo, cuf_rvo); call copy3(rwo, cuf_rwo)
         cuf_ref = .true.
-        call mom_core(mode, u, v, w, cuf_ru, rv, rw, cuf_ruo, rvo, rwo, p, gpt, hc, hf, lyu, lyu_bc, lyv, &
-                      dx, dz, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pfac)
+        call mom_core(mode, u, v, w, cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo, p, gpt, hc, hf, lyu, &
+                      lyu_bc, lyv, dx, dz, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pfac)
         cuf_ref = .false.
       end if
+    end if
+    !
+    !=========================== u-equation (x-face i, y-centre j, z-centre k)
+    if (cu) then
+#ifdef _CUF
       !$acc host_data use_device(u, v, w, p, ru, ruo, hc, lyu, lyu_bc)
       call mom_u_cuf(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
                      idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
       !$acc end host_data
-      if (.not. cuf_checked) call check_cuf(mode, ru, ruo)
 #endif
     else if (mom_split) then
       ! convective part into ru
@@ -235,10 +240,16 @@ contains
         end do
       end do
     end if
-    if (cuf_ref) return      ! reference pass of the mom_cuf check: u-equation only
     !
     !=========================== v-equation (x-centre i, y-face j, z-centre k)
-    if (mom_split) then
+    if (cv) then
+#ifdef _CUF
+      !$acc host_data use_device(u, v, w, p, rv, rvo, hc, hf, lyv, gpt)
+      call mom_v_cuf(u, v, w, p, rv, rvo, hc, hf, lyv, gpt, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
+                     idx, idz, idx2, idz2, nu, yvis, gdt, zdt, cexp, pfac)
+      !$acc end host_data
+#endif
+    else if (mom_split) then
       if (kchunk > 1) then
         !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
         do kb = 1, nkb
@@ -319,7 +330,14 @@ contains
     end if
     !
     !=========================== w-equation (x-centre i, y-centre j, z-face k)
-    if (mom_split) then
+    if (cw) then
+#ifdef _CUF
+      !$acc host_data use_device(u, v, w, p, rw, rwo, hc, lyu)
+      call mom_w_cuf(u, v, w, p, rw, rwo, hc, lyu, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
+                     idx, idz, idx2, idz2, nu, yvis, gdt, zdt, cexp, pgz)
+      !$acc end host_data
+#endif
+    else if (mom_split) then
       if (kchunk > 1) then
         !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,fm3,fm1,fp1,fp3)
         do kb = 1, nkb
@@ -398,6 +416,7 @@ contains
         end do
       end do
     end if
+    if (mom_cuf .and. .not. cuf_ref .and. .not. cuf_checked) call check_cuf(mode, ru, rv, rw, ruo, rvo, rwo, cu, cv, cw)
   end subroutine mom_core
   !
   ! b <- a (interior and halos)
@@ -416,32 +435,44 @@ contains
     end do
   end subroutine copy3
   !
-  ! mom_cuf, first call: u-equation result of the CUDA kernel (ru, and ruo in the fused mode 1) against
-  ! the OpenACC reference (cuf_ru, cuf_ruo); max |difference| / max |value| of rank 0 to standard output
-  subroutine check_cuf(mode, ru, ruo)
+  ! mom_cuf, first call: results of the CUDA kernels (ru, rv, rw, and ruo, rvo, rwo in the fused mode 1)
+  ! against the OpenACC reference (cuf_r*); max |difference| / max |value| of rank 0 to standard output
+  subroutine check_cuf(mode, ru, rv, rw, ruo, rvo, rwo, cu, cv, cw)
     integer,  intent(in) :: mode
-    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, ruo
-    real(rp) :: d1, m1, d2, m2
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: ru, rv, rw, ruo, rvo, rwo
+    logical,  intent(in) :: cu, cv, cw
     cuf_checked = .true.
-    call max_diff(ru, cuf_ru, d1, m1)
-    call max_diff(ruo, cuf_ruo, d2, m2)
-    if (myid == 0) then
-      write(*,'(a,i0,a,es10.3,a,es10.3)') ' mom_cuf check (rank 0, mode ', mode, '): ru:  max |CUDA - OpenACC| =', &
-        d1, ', max |ru| =', m1
-      if (mode == 1) write(*,'(a,es10.3,a,es10.3)') '                              ruo: max |CUDA - OpenACC| =', &
-        d2, ', max |ruo| =', m2
+    if (cu) call report('ru', ru, cuf_ru, ny)
+    if (cv) call report('rv', rv, cuf_rv, ny-1)
+    if (cw) call report('rw', rw, cuf_rw, ny)
+    if (mode == 1) then
+      if (cu) call report('ruo', ruo, cuf_ruo, ny)
+      if (cv) call report('rvo', rvo, cuf_rvo, ny-1)
+      if (cw) call report('rwo', rwo, cuf_rwo, ny)
     end if
-    !$acc exit data delete(cuf_ru, cuf_ruo)
-    deallocate(cuf_ru, cuf_ruo)
+    !$acc exit data delete(cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo)
+    deallocate(cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo)
+  contains
+    subroutine report(name, a, ar, jm)
+      character(len=*), intent(in) :: name
+      real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ar
+      integer, intent(in) :: jm
+      real(rp) :: d, m
+      call max_diff(a, ar, d, m, jm)
+      if (myid == 0) write(*,'(a,i0,4a,es10.3,3a,es10.3)') ' mom_cuf check (rank 0, mode ', mode, '): ', &
+        name, repeat(' ', 4-len(name)), 'max |CUDA - OpenACC| =', d, ', max |', name, '| =', m
+    end subroutine report
   end subroutine check_cuf
   !
-  ! d = max |a - ar|, m = max |ar| over the interior points 1..nxl, 1..ny, 1..nzl
-  subroutine max_diff(a, ar, d, m)
+  ! d = max |a - ar|, m = max |ar| over the interior points 1..nxl, 1..ny (or 1..jmax), 1..nzl
+  subroutine max_diff(a, ar, d, m, jmax)
     real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, ar
     real(rp), intent(out) :: d, m
+    integer, intent(in), optional :: jmax
     integer  :: i, j, k, nxl_, nzl_, ny_
     real(rp) :: dd, mm
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    if (present(jmax)) ny_ = jmax
     dd = 0; mm = 0
     !$acc parallel loop gang vector collapse(3) default(present) reduction(max:dd,mm)
     do k = 1, nzl_
