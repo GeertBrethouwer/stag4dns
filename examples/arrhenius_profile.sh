@@ -18,7 +18,8 @@
 #   NCU_SET     Nsight Compute section set (default full)
 #   KERNELS     regular expression of the kernels for Nsight Compute
 #   IMPL_MAXREGS register limits of the y-solves (helmholtz_oop/oop2) to compare in section 10 (make
-#               IMPL_MAXREG=..., CUF=1 builds, all CUDA kernels, NSCAL scalars; default "64 80"; empty: skip)
+#               IMPL_MAXREG=..., CUF=1 builds, all CUDA kernels, NSCAL scalars; default empty: skip;
+#               measured 12 Dec 2026: "64 80" spill and are slower)
 #   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
 #   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
@@ -71,7 +72,7 @@ MOM_SPLIT=${MOM_SPLIT-.false.}
 NSCAL=${NSCAL-2}
 CUF=${CUF:-1}
 NCCL_TUNE=${NCCL_TUNE-}
-IMPL_MAXREGS=${IMPL_MAXREGS-64 80}
+IMPL_MAXREGS=${IMPL_MAXREGS-}
 VAR_KERNELS=${VAR_KERNELS:-mom_core|mod_cuf}
 VAR_COUNT=${VAR_COUNT:-9}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}

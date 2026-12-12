@@ -22,7 +22,7 @@ FFLAGS := -O3 -fast -tp=neoverse-v2
 # register limit of the momentum RHS kernels: none (profile of 5 Dec 2026: with the default loop order,
 # kchunk = 16, a limit of 128 registers spills; 128 helps only with kchunk = 0, zmarch = .false.)
 RHS_MAXREG := 0
-# register limit of the y-solves of mod_implicit: none until the profile (section 10, IMPL_MAXREGS) shows a gain
+# register limit of the y-solves of mod_implicit: none (profile of 12 Dec 2026: 64 and 80 spill and are slower)
 IMPL_MAXREG ?= 0
 # CUDA Fortran kernels of mod_cuf.F90 (momentum and scalar right-hand sides, shared-memory tiling): built in;
 # used with mom_cuf = .true., scal_cuf = .true. in &parallel (profile of 11 Dec 2026, 2048x321x1536 on 4 GPUs:
