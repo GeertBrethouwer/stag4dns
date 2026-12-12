@@ -118,6 +118,10 @@ module mod_param
   ! stag4dns extension: the divergence and the velocity correction of the incremental projection by
   ! CUDA Fortran kernels (mod_cuf.F90; only with CUF=1)
   logical :: proj_cuf = .false.
+  ! proj_cuf_ty: tile height of the projection kernels, 16 (blocks of 32 x 16, one per SM) or 8 (32 x 8,
+  ! two per SM); proj_cuf_div = .false.: the divergence by OpenACC, only the correction by CUDA
+  integer :: proj_cuf_ty = 16
+  logical :: proj_cuf_div = .true.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
   ! (1 = in one piece, without overlap)
@@ -161,7 +165,8 @@ contains
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
                         cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split, mom_cuf, &
-                        mom_cuf_eqs, scal_cuf, proj_cuf
+                        mom_cuf_eqs, scal_cuf, proj_cuf, &
+                        proj_cuf_ty, proj_cuf_div
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -209,6 +214,7 @@ contains
       proj_cuf = .false.
     end if
 #endif
+    if (proj_cuf_ty /= 16 .and. proj_cuf_ty /= 8) call abort_input('proj_cuf_ty must be 16 or 8')
     if (rk_stages == 4) then
       rk_gam = rk4_gam; rk_zet = rk4_zet
     else
@@ -272,7 +278,15 @@ contains
     if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
     if (mom_cuf) write(*,'(3a)') '  momentum equations ', trim(mom_cuf_eqs), ': CUDA Fortran kernels of mod_cuf (mom_cuf)'
     if (scal_cuf) write(*,'(a)') '  scalar right-hand side: CUDA Fortran kernel of mod_cuf (scal_cuf)'
-    if (proj_cuf) write(*,'(a)') '  projection (divergence, velocity correction): CUDA Fortran kernels of mod_cuf (proj_cuf)'
+    if (proj_cuf) then
+      if (proj_cuf_div) then
+        write(*,'(a,i0,a)') '  projection (divergence, velocity correction): CUDA Fortran kernels of mod_cuf ' // &
+          '(proj_cuf), tiles 32 x ', proj_cuf_ty, ' (proj_cuf_ty)'
+      else
+        write(*,'(a,i0,a)') '  projection (velocity correction only, proj_cuf_div = F): CUDA Fortran kernel ' // &
+          'of mod_cuf (proj_cuf), tiles 32 x ', proj_cuf_ty, ' (proj_cuf_ty)'
+      end if
+    end if
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

@@ -9,7 +9,7 @@
 # (or set the project below). The output is in slurm-<jobid>.out, the build log in build.log.
 # The build (configs/arrhenius.mk) includes the CUDA Fortran kernels of mod_cuf.F90; to use them (faster,
 # results bit-identical to the OpenACC kernels), put in &parallel of input.nml:
-#   mom_cuf = .true., scal_cuf = .true.   (and proj_cuf = .true. once the profile shows it pays)
+#   mom_cuf = .true., scal_cuf = .true., proj_cuf = .true.
 #
 #SBATCH -J stag4dns
 ##SBATCH -A naiss20XX-X-XX-gpu     # your project (or sbatch -A ...)

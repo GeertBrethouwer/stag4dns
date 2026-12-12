@@ -34,7 +34,7 @@ module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs, proj_cuf
+  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs, proj_cuf, proj_cuf_ty, proj_cuf_div
 #ifdef _CUF
   use mod_cuf, only: mom_u_cuf, mom_v_cuf, mom_w_cuf, div_cuf, corr_cuf
 #endif
@@ -664,7 +664,7 @@ contains
     real(rp), allocatable :: dr(:,:,:)
     real(rp) :: ur, idx, idz, buf(3), dd, mm
     integer  :: i, j, k, nxl_, nzl_, ny_, ierr
-    if (.not. (proj_cuf .and. pdiv_on)) then
+    if (.not. (proj_cuf .and. proj_cuf_div .and. pdiv_on)) then
       if (present(usum)) then
         call divergence(u, v, w, dvt, dx, dz, fac, d, hc, usum)
       else
@@ -676,7 +676,7 @@ contains
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz
     !$acc host_data use_device(u, v, w, d, dvt)
-    call div_cuf(u, v, w, d, dvt, nxl_, ny_, nzl_, jlo, jhi, kchunk, idx, idz, fac)
+    call div_cuf(u, v, w, d, dvt, nxl_, ny_, nzl_, jlo, jhi, kchunk, proj_cuf_ty, idx, idz, fac)
     !$acc end host_data
     if (present(usum)) call usum_acc(u, hc, usum)
     if (pdiv_checked) return
@@ -800,7 +800,7 @@ contains
     call add_halo_xz(p, ph)
     fx = fac/dx; fz = fac/dz
     !$acc host_data use_device(u, v, w, p, ph, py, gpt)
-    call corr_cuf(u, v, w, p, ph, py, gpt, nxl_, ny_, nzl_, jlo, jhi, kchunk, fx, fz, fac, du)
+    call corr_cuf(u, v, w, p, ph, py, gpt, nxl_, ny_, nzl_, jlo, jhi, kchunk, proj_cuf_ty, fx, fz, fac, du)
     !$acc end host_data
     if (chk) then
       pcor_checked = .true.
