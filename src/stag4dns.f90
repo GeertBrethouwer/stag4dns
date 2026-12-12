@@ -394,12 +394,13 @@ contains
       do j = 1, ny_
         do i = 1, nxl_
           ru(i,j,k) = py(i,j,k)
+          p(i,j,k)  = p(i,j,k) + py(i,j,k)
         end do
       end do
     end do
     call halo_xz(ru)
-    ! u = u* - fac*grad(phi) and p = p + phi in one pass, halos of p included (no halo exchange of p)
-    call correct_vel_inc(u, v, w, p, ru, gpt, dx, dz, fac, du)
+    call add_halo_xz(p, ru)   ! halos of p from those of phi (no halo exchange of p)
+    call correct_vel(u, v, w, ru, gpt, dx, dz, fac, du)
     call toc('proj:correct')
   end subroutine project_incremental
   !

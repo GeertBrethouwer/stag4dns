@@ -17,6 +17,8 @@
 #   NCU_COUNT   kernel launches measured by Nsight Compute (default 30: about two RK stages of the kernels below)
 #   NCU_SET     Nsight Compute section set (default full)
 #   KERNELS     regular expression of the kernels for Nsight Compute
+#   IMPL_MAXREGS register limits of the y-solves (helmholtz_oop/oop2) to compare in section 10 (make
+#               IMPL_MAXREG=..., CUF=1 builds, all CUDA kernels, NSCAL scalars; default "64 80"; empty: skip)
 #   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
 #   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
@@ -53,7 +55,7 @@
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=72
-#SBATCH -t 02:00:00
+#SBATCH -t 02:30:00
 
 module load GPU/buildenv-nvhpc/25.9-cu13.0
 
@@ -69,6 +71,7 @@ MOM_SPLIT=${MOM_SPLIT-.false.}
 NSCAL=${NSCAL-2}
 CUF=${CUF:-1}
 NCCL_TUNE=${NCCL_TUNE-}
+IMPL_MAXREGS=${IMPL_MAXREGS-64 80}
 VAR_KERNELS=${VAR_KERNELS:-mom_core|mod_cuf}
 VAR_COUNT=${VAR_COUNT:-9}
 KERNELS=${KERNELS:-'mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz|correct_vel|divergence|project_incremental|shift_u|bulk_velocity|band_solve'}
@@ -101,6 +104,18 @@ if [ "$CUF" = 1 ]; then
     CUFMSG="CUF build FAILED (mom_cuf variants skipped), $OUT/build_cuf.log:"$'\n'"$(grep -iE -B2 -A3 'error|severe' $OUT/build_cuf.log | head -40)"
   fi
   echo "$CUFMSG"
+fi
+# builds with a register limit of the y-solves (section 10), CUF=1 as in production
+IMPLB=
+if [ -n "$XC" ]; then
+  for r in $IMPL_MAXREGS; do
+    touch $S4/src/mod_implicit.f90
+    if (cd $S4 && make -j 1 CONFIG=configs/arrhenius.mk CUF=1 IMPL_MAXREG=$r) > $OUT/build_impl$r.log 2>&1; then
+      cp $S4/stag4dns $OUT/bin/stag4dns_impl$r; IMPLB="$IMPLB $r"
+    else
+      echo "build IMPL_MAXREG=$r FAILED ($OUT/build_impl$r.log)"
+    fi
+  done
 fi
 for r in $MAXREGS default; do
   # (serial make: the compiler messages of different files must not be interleaved)
@@ -240,7 +255,7 @@ fi
 # ---- compiler information of the kernels
 {
 echo; echo "==================== 4. compiler (-Minfo=accel) of the main routines ===================="
-awk '/^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|correct_vel_inc|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|correct_vel_inc|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
+awk '/^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|add_halo_xz|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/{p=1} /^[a-z_0-9]+:$/{if(!($0 ~ /^(mom_core|momentum_rhs|rk_update|scalar_rhs|helmholtz_y|helmholtz_oop|helmholtz_oop2|correct_vel|add_halo_xz|divergence|project_incremental|shift_u|band_solve|band_solve_s|transpose_y_to_s|transpose_s_to_y):/))p=0} p' $OUT/minfo.txt | head -250
 } >> $SUM
 
 # ---- 5. variants of the momentum kernels: register limit x loop order (Nsight Compute, metrics only)
@@ -481,6 +496,58 @@ if [ -n "$NSCAL" ]; then
       fi
       } >> $SUM
     fi
+  fi
+fi
+
+# ---- 10. register limit of the y-solves (IMPL_MAXREG): all CUDA kernels, NSCAL scalars; timers of short
+#      runs and Nsight Compute of the helmholtz kernels
+if [ -n "$IMPLB" ]; then
+  n=${NSCAL##* }; n=${n:-0}
+  {
+  echo; echo "==================== 10. y-solves: register limit (IMPL_MAXREG; CUF=1, mom_cuf, scal_cuf, nscal=$n; $NSTEP_TR steps) ===================="
+  printf '%-6s %12s %12s %12s %12s\n' limit "s/step" "implicit_y" "scalars" "step"
+  } >> $SUM
+  for r in 0 $IMPLB; do
+    B=$OUT/bin/stag4dns_impl$r; [ $r = 0 ] && B=$XC
+    V=$OUT/impl_$r; mkdir -p $V/data; cd $V
+    mknml $V $NSTEP_TR
+    python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n parallel:scal_cuf=.true. \
+      parallel:mom_cuf=.true. parallel:mom_split=.false.
+    echo "== IMPL_MAXREG=$r"
+    srun --mpi=pmix env $NCCL_TASK_ENV $B > run.log 2>&1
+    echo "  exit code $?; $V/run.log"
+    st=$(awk '/wall-clock time per time step:/{print $(NF-1); exit}' run.log)
+    iy=$(awk '$1=="implicit_y"{print $6}' run.log | tail -1)
+    sc=$(awk '$1=="scalars"{print $6}' run.log | tail -1)
+    sp=$(awk '$1=="step"{print $6}' run.log | tail -1)
+    printf '%-6s %12s %12s %12s %12s\n' $r "${st:-failed}" "$iy" "$sc" "$sp" >> $SUM
+  done
+  {
+  echo "(limit 0: no limit; s per step, average over the ranks; scalars includes their y-solves)"
+  echo "last log line of each run (must agree exactly: the limit does not change the arithmetic):"
+  for r in 0 $IMPLB; do echo "  $r: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/impl_$r/run.log | tail -1)"; done
+  } >> $SUM
+  if [ -n "$NCU" ]; then
+    for r in 0 $IMPLB; do
+      B=$OUT/bin/stag4dns_impl$r; [ $r = 0 ] && B=$XC
+      V=$OUT/impl_ncu_$r; mkdir -p $V/data; cd $V
+      mknml $V 1
+      python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n parallel:scal_cuf=.true. \
+        parallel:mom_cuf=.true. parallel:mom_split=.false.
+      export PROF="$NCU --metrics $M -k regex:helmholtz -c 6 -f -o $V/rank0"
+      echo "== Nsight Compute, helmholtz kernels, IMPL_MAXREG=$r"
+      srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $B > run.log 2>&1
+      echo "  exit code $?; $V/run.log"
+      {
+      echo; echo "---- helmholtz kernels, IMPL_MAXREG=$r (Nsight Compute, rank 0, 6 launches)"
+      if [ -f rank0.ncu-rep ]; then
+        $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
+        python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
+      else
+        echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
+      fi
+      } >> $SUM
+    done
   fi
 fi
 

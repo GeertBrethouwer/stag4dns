@@ -43,6 +43,7 @@ INCS     :=
 LIBS     :=
 COBJ     :=
 RHS_MAXREG ?= 0
+IMPL_MAXREG ?= 0
 
 ifeq ($(strip $(GPU)),1)
   # NVIDIA HPC SDK (nvfortran): OpenACC on the GPU, cuFFT
@@ -53,6 +54,11 @@ ifeq ($(strip $(GPU)),1)
   # (a separate variable XFLAGS in the compile rules: a CONFIG file may define FFLAGS with :=)
   ifneq ($(filter-out 0,$(strip $(RHS_MAXREG))),)
     $(BUILDDIR)/mod_rhs.o: private XFLAGS = -gpu=$(GPU_CC),maxregcount:$(strip $(RHS_MAXREG))
+  endif
+  # IMPL_MAXREG=n: the same for the column solvers of mod_implicit (helmholtz_oop, helmholtz_oop2), e.g.
+  #   make CONFIG=configs/arrhenius.mk IMPL_MAXREG=64      (0: no limit)
+  ifneq ($(filter-out 0,$(strip $(IMPL_MAXREG))),)
+    $(BUILDDIR)/mod_implicit.o: private XFLAGS = -gpu=$(GPU_CC),maxregcount:$(strip $(IMPL_MAXREG))
   endif
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
@@ -110,7 +116,7 @@ $(BUILDDIR):
 
 # processor type + compiler settings of the build (rebuild everything when they change)
 STAMP := $(BUILDDIR)/.arch
-STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS) rhs_maxreg=$(strip $(RHS_MAXREG))
+STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS) rhs_maxreg=$(strip $(RHS_MAXREG)) impl_maxreg=$(strip $(IMPL_MAXREG))
 $(STAMP): FORCE | $(BUILDDIR)
 	@echo '$(STAMPTXT)' | cmp -s - $@ || echo '$(STAMPTXT)' > $@
 FORCE:
