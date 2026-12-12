@@ -381,26 +381,15 @@ contains
     if (present(cfr)) docfr = cfr
     call tic('proj:divergence')
     if (docfr) then
-      call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py, hc, usum)   ! + local sum of u*hc
+      call proj_divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py, hc, usum)   ! + local sum of u*hc
     else
-      call divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
+      call proj_divergence(u, v, w, dvt, dx, dz, 1._rp/fac, py)
     end if
     call toc('proj:divergence')
     call poisson_solve(py)
     du = cfr_shift(fac, docfr, usum)
     call tic('proj:correct')
-    !$acc parallel loop collapse(3) default(present)
-    do k = 1, nzl_
-      do j = 1, ny_
-        do i = 1, nxl_
-          ru(i,j,k) = py(i,j,k)
-          p(i,j,k)  = p(i,j,k) + py(i,j,k)
-        end do
-      end do
-    end do
-    call halo_xz(ru)
-    call add_halo_xz(p, ru)   ! halos of p from those of phi (no halo exchange of p)
-    call correct_vel(u, v, w, ru, gpt, dx, dz, fac, du)
+    call proj_correct(u, v, w, p, ru, py, gpt, dx, dz, fac, du)   ! ru holds phi with halos
     call toc('proj:correct')
   end subroutine project_incremental
   !

@@ -34,18 +34,22 @@ module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs
+  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs, proj_cuf
 #ifdef _CUF
-  use mod_cuf, only: mom_u_cuf, mom_v_cuf, mom_w_cuf
+  use mod_cuf, only: mom_u_cuf, mom_v_cuf, mom_w_cuf, div_cuf, corr_cuf
 #endif
   implicit none
   private
   public :: update_bcs, bc_ghost_y, momentum_rhs, momentum_rhs_imp, divergence, correct_vel, add_halo_xz, add_buoyancy
+  public :: proj_divergence, proj_correct
   public :: copy3, max_diff       ! also for the scal_cuf check of mod_scalar
   ! mom_cuf: the results of the CUDA kernels are compared once per mode (first call) with those of the
   ! OpenACC code; an equation whose results differ goes back to the OpenACC kernel (see check_cuf)
   logical :: cuf_checked(0:1) = .false., cuf_ref = .false.
   real(rp), allocatable, dimension(:,:,:) :: cuf_ru, cuf_rv, cuf_rw, cuf_ruo, cuf_rvo, cuf_rwo
+  ! proj_cuf: divergence and velocity correction of the incremental projection by the CUDA kernels of
+  ! mod_cuf; first call of each compared with the OpenACC code (falls back to it on any difference)
+  logical :: pdiv_on = .true., pcor_on = .true., pdiv_checked = .false., pcor_checked = .false.
 contains
   !
   subroutine update_bcs(u, v, w, uwb, uwt)
@@ -645,4 +649,196 @@ contains
       end do
     end do
   end subroutine add_halo_xz
+  !
+  !---------------------------------------------------------------------
+  ! incremental projection, divergence d = div(u*)*fac (and the local sum of u*hc for 'cfr'):
+  ! divergence, or with proj_cuf the CUDA kernel div_cuf (the sum of u*hc then by usum_acc, the same
+  ! OpenACC reduction as in divergence). First CUDA call: d compared with divergence (all ranks).
+  !---------------------------------------------------------------------
+  subroutine proj_divergence(u, v, w, dvt, dx, dz, fac, d, hc, usum)
+    real(rp), intent(in), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w
+    real(rp), intent(in)  :: dvt(-nbmax:nbmax,1:ny), dx, dz, fac
+    real(rp), intent(out) :: d(nxl, ny, nzl)
+    real(rp), intent(in),  optional :: hc(jlo:jhi)
+    real(rp), intent(out), optional :: usum
+    real(rp), allocatable :: dr(:,:,:)
+    real(rp) :: ur, idx, idz, buf(3), dd, mm
+    integer  :: i, j, k, nxl_, nzl_, ny_, ierr
+    if (.not. (proj_cuf .and. pdiv_on)) then
+      if (present(usum)) then
+        call divergence(u, v, w, dvt, dx, dz, fac, d, hc, usum)
+      else
+        call divergence(u, v, w, dvt, dx, dz, fac, d)
+      end if
+      return
+    end if
+#ifdef _CUF
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    idx = 1/dx; idz = 1/dz
+    !$acc host_data use_device(u, v, w, d, dvt)
+    call div_cuf(u, v, w, d, dvt, nxl_, ny_, nzl_, jlo, jhi, kchunk, idx, idz, fac)
+    !$acc end host_data
+    if (present(usum)) call usum_acc(u, hc, usum)
+    if (pdiv_checked) return
+    pdiv_checked = .true.
+    allocate(dr(nxl, ny, nzl))
+    !$acc enter data create(dr)
+    ur = 0
+    if (present(usum)) then
+      call divergence(u, v, w, dvt, dx, dz, fac, dr, hc, ur)
+    else
+      call divergence(u, v, w, dvt, dx, dz, fac, dr)
+    end if
+    dd = 0; mm = 0
+    !$acc parallel loop gang vector collapse(3) default(present) reduction(max:dd,mm)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+          dd = max(dd, abs(d(i,j,k) - dr(i,j,k))); mm = max(mm, abs(dr(i,j,k)))
+        end do
+      end do
+    end do
+    buf = [dd, mm, 0._rp]
+    if (present(usum)) buf(3) = abs(usum - ur)/max(abs(ur), tiny(ur))
+    call MPI_Allreduce(MPI_IN_PLACE, buf, 3, MPI_DOUBLE_PRECISION, MPI_MAX, comm_cart, ierr)
+    if (myid == 0) then
+      write(*,'(a,es10.3,a,es10.3)') ' proj_cuf check (all ranks): div max |CUDA - OpenACC| =', buf(1), &
+        ', max |div| =', buf(2)
+      if (present(usum)) write(*,'(a,es10.3)') ' proj_cuf check (all ranks): sum u*hc, relative difference =', buf(3)
+    end if
+    if (buf(1) > 0) then
+      !$acc parallel loop collapse(3) default(present)
+      do k = 1, nzl_
+        do j = 1, ny_
+          do i = 1, nxl_
+            d(i,j,k) = dr(i,j,k)
+          end do
+        end do
+      end do
+      if (present(usum)) usum = ur
+      pdiv_on = .false.
+      if (myid == 0) write(*,'(a)') ' WARNING: proj_cuf: the CUDA divergence kernel differs from the OpenACC '// &
+        'kernel; the OpenACC result is used, and the OpenACC kernel from now on'
+    end if
+    !$acc exit data delete(dr)
+    deallocate(dr)
+#endif
+  end subroutine proj_divergence
+  !
+  ! local sum of u*hc (as in divergence: same loops and reduction)
+  subroutine usum_acc(u, hc, usum)
+    real(rp), intent(in)  :: u(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), hc(jlo:jhi)
+    real(rp), intent(out) :: usum
+    integer  :: i, j, k, nxl_, nzl_, ny_
+    real(rp) :: su, h
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    su = 0._rp
+    !$acc parallel loop gang collapse(2) default(present) private(h) reduction(+:su)
+    do k = 1, nzl_
+      do j = 1, ny_
+        h = hc(j)
+        !$acc loop vector reduction(+:su)
+        do i = 1, nxl_
+          su = su + u(i,j,k)*h
+        end do
+      end do
+    end do
+    usum = su
+  end subroutine usum_acc
+  !
+  !---------------------------------------------------------------------
+  ! incremental projection, correction: phi = py (Poisson solution) with x/z halos in ph (ru),
+  ! p = p + phi (halos included, add_halo_xz), u = u* - fac*grad(phi) + du.
+  ! OpenACC: ph = py, p = p + py (one loop), halo exchange of ph, correct_vel.
+  ! proj_cuf: only the boundary layers of ph that the halo exchange sends are copied from py; the CUDA
+  ! kernel corr_cuf reads phi from py (interior) and ph (halos) and updates u, v, w and p in one pass.
+  ! First CUDA call: compared with the OpenACC result (all ranks).
+  !---------------------------------------------------------------------
+  subroutine proj_correct(u, v, w, p, ph, py, gpt, dx, dz, fac, du)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, p, ph
+    real(rp), intent(in) :: py(nxl, ny, nzl), gpt(-nbmax:nbmax,0:ny), dx, dz, fac, du
+    real(rp), allocatable, dimension(:,:,:) :: ur, vr, wr, pr
+    real(rp) :: fx, fz, d1, d2, d3, d4, m1, m2, m3, m4
+    integer  :: i, j, k, nxl_, nzl_, ny_
+    logical  :: chk
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    if (.not. (proj_cuf .and. pcor_on)) then
+      call corr_acc(u, v, w, p, ph, py, gpt, dx, dz, fac, du)
+      return
+    end if
+#ifdef _CUF
+    chk = .not. pcor_checked
+    if (chk) then
+      ! reference: the OpenACC path on copies (it also fills ph completely and exchanges its halos)
+      allocate(ur, mold=u); allocate(vr, mold=u); allocate(wr, mold=u); allocate(pr, mold=u)
+      !$acc enter data create(ur, vr, wr, pr)
+      call copy3(u, ur); call copy3(v, vr); call copy3(w, wr); call copy3(p, pr)
+      call corr_acc(ur, vr, wr, pr, ph, py, gpt, dx, dz, fac, du)
+    else
+      ! boundary layers of ph sent by the halo exchange (x: i = 1..ng, nxl-ng+1..nxl; z: k = 1..ng,
+      ! nzl-ng+1..nzl)
+      !$acc parallel loop collapse(3) default(present)
+      do k = 1, nzl_
+        do j = 1, ny_
+          do i = 1, ng
+            ph(i, j, k) = py(i, j, k)
+            ph(nxl_-ng+i, j, k) = py(nxl_-ng+i, j, k)
+          end do
+        end do
+      end do
+      !$acc parallel loop collapse(3) default(present)
+      do k = 1, ng
+        do j = 1, ny_
+          do i = 1, nxl_
+            ph(i, j, k) = py(i, j, k)
+            ph(i, j, nzl_-ng+k) = py(i, j, nzl_-ng+k)
+          end do
+        end do
+      end do
+      call halo_xz(ph)
+    end if
+    call add_halo_xz(p, ph)
+    fx = fac/dx; fz = fac/dz
+    !$acc host_data use_device(u, v, w, p, ph, py, gpt)
+    call corr_cuf(u, v, w, p, ph, py, gpt, nxl_, ny_, nzl_, jlo, jhi, kchunk, fx, fz, fac, du)
+    !$acc end host_data
+    if (chk) then
+      pcor_checked = .true.
+      call max_diff(u, ur, d1, m1, ny, .true.)
+      call max_diff(v, vr, d2, m2, ny-1, .true.)
+      call max_diff(w, wr, d3, m3, ny, .true.)
+      call max_diff(p, pr, d4, m4, ny, .true.)
+      if (myid == 0) write(*,'(a,4(a,es10.3))') ' proj_cuf check (all ranks): correction max |CUDA - OpenACC|', &
+        ' u', d1, ', v', d2, ', w', d3, ', p', d4
+      if (max(d1, d2, d3, d4) > 0) then
+        call copy3(ur, u); call copy3(vr, v); call copy3(wr, w); call copy3(pr, p)
+        pcor_on = .false.
+        if (myid == 0) write(*,'(a)') ' WARNING: proj_cuf: the CUDA correction kernel differs from the OpenACC '// &
+          'code; the OpenACC result is used, and the OpenACC code from now on'
+      end if
+      !$acc exit data delete(ur, vr, wr, pr)
+      deallocate(ur, vr, wr, pr)
+    end if
+#endif
+  end subroutine proj_correct
+  !
+  ! OpenACC correction: ph = py, p = p + py, halo exchange of ph, halos of p from those of ph, correct_vel
+  subroutine corr_acc(u, v, w, p, ph, py, gpt, dx, dz, fac, du)
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: u, v, w, p, ph
+    real(rp), intent(in) :: py(nxl, ny, nzl), gpt(-nbmax:nbmax,0:ny), dx, dz, fac, du
+    integer :: i, j, k, nxl_, nzl_, ny_
+    nxl_ = nxl; nzl_ = nzl; ny_ = ny
+    !$acc parallel loop collapse(3) default(present)
+    do k = 1, nzl_
+      do j = 1, ny_
+        do i = 1, nxl_
+          ph(i,j,k) = py(i,j,k)
+          p(i,j,k)  = p(i,j,k) + py(i,j,k)
+        end do
+      end do
+    end do
+    call halo_xz(ph)
+    call add_halo_xz(p, ph)   ! halos of p from those of phi (no halo exchange of p)
+    call correct_vel(u, v, w, ph, gpt, dx, dz, fac, du)
+  end subroutine corr_acc
 end module mod_rhs

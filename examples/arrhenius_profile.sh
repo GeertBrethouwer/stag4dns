@@ -153,7 +153,7 @@ mknml() {   # mknml <dir> <nstep>
   python3 $S4/tools/nml_set.py $RUN/input.nml $1/input.nml time:nstep=$2 "init:restart_file='$RF'" \
     "output:data_dir='data'" output:iout_restart=0 output:iout_save_stats=0 output:iout_samples=0 \
     output:tout_samples=0.0 output:iout_field=0 output:timing=.true. output:timing_sync=.true. \
-    parallel:mom_cuf=.false. parallel:scal_cuf=.false.
+    parallel:mom_cuf=.false. parallel:scal_cuf=.false. parallel:proj_cuf=.false.
 }
 mknml $OUT/nsys $NSTEP_NSYS
 mknml $OUT/ncu 1
@@ -411,17 +411,20 @@ if [ -n "$NSCAL" ]; then
   printf '%-6s %12s %12s %12s %12s\n' nscal "s/step" "scalars" "rhs" "implicit_y"
   } >> $SUM
   for n in $NSCAL; do
-    for c in acc cuf all; do
+    for c in acc cuf all prj; do
       [ $c != acc ] && [ -z "$XC" ] && continue
       V=$OUT/scal_$n; B=$X; lab=$n
       [ $c = cuf ] && { V=$OUT/scal_${n}_cuf; B=$XC; lab="$n,cuf"; }
       [ $c = all ] && { V=$OUT/scal_${n}_all; B=$XC; lab="$n,all"; }
+      [ $c = prj ] && { V=$OUT/scal_${n}_prj; B=$XC; lab="$n,prj"; }
       mkdir -p $V/data; cd $V
       mknml $V $NSTEP_TR
       python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
       [ $c = cuf ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true.
       [ $c = all ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
                         parallel:mom_cuf=.true. parallel:mom_split=.false.
+      [ $c = prj ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
+                        parallel:mom_cuf=.true. parallel:mom_split=.false. parallel:proj_cuf=.true.
       echo "== nscal=$n ($c)"
       srun --mpi=pmix env $NCCL_TASK_ENV $B > run.log 2>&1
       echo "  exit code $?; $V/run.log"
@@ -434,7 +437,8 @@ if [ -n "$NSCAL" ]; then
   done
   {
   echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.;"
-  echo " n,cuf: CUF=1 build with scal_cuf=.true.; n,all: also mom_cuf=.true., all CUDA kernels)"
+  echo " n,cuf: CUF=1 build with scal_cuf=.true.; n,all: also mom_cuf=.true.; n,prj: also proj_cuf=.true.,"
+  echo " all CUDA kernels)"
   for n in $NSCAL; do
     echo "---- timers, nscal=$n"
     sed -n '/^ name /,/^ ----/p' $OUT/scal_$n/run.log | grep -v '^ ----'
@@ -451,6 +455,13 @@ if [ -n "$NSCAL" ]; then
       sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_all/run.log | grep -v '^ ----'
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_all/run.log | tail -1)"
       grep -E 'cuf check|_cuf: launch|scal_cuf_run|WARNING' $OUT/scal_${n}_all/run.log | sed 's/^/  /'
+    fi
+    if [ -f $OUT/scal_${n}_prj/run.log ]; then
+      echo "---- timers, nscal=$n, mom_cuf=.true., scal_cuf=.true., proj_cuf=.true."
+      sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_prj/run.log | grep -v '^ ----'
+      echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_prj/run.log | tail -1)"
+      echo "  same step, n,all: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_all/run.log | tail -1)"
+      grep -E 'cuf check|_cuf: launch|WARNING' $OUT/scal_${n}_prj/run.log | sed 's/^/  /'
     fi
   done
   } >> $SUM
@@ -550,6 +561,30 @@ if [ -n "$IMPLB" ]; then
       } >> $SUM
     done
   fi
+fi
+
+# ---- 11. projection kernels (proj_cuf): Nsight Compute of a 1-step run of the CUF=1 build, rank 0: the
+#      CUDA kernels div_kernel and corr_kernel and the OpenACC kernels of the projection (the first call
+#      of each CUDA kernel also runs the OpenACC code, for the check)
+if [ -n "$NCU" ] && [ -n "$XC" ]; then
+  V=$OUT/proj_ncu; mkdir -p $V/data; cd $V
+  mknml $V 1
+  python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:proj_cuf=.true.
+  PK='div_kernel|corr_kernel|divergence|correct_vel|usum_acc|proj_correct|corr_acc|add_halo_xz|halo'
+  export PROF="$NCU --metrics $M -k regex:$PK -c 40 -f -o $V/rank0"
+  echo "== Nsight Compute, projection kernels (proj_cuf)"
+  srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $XC > run.log 2>&1
+  echo "  exit code $?; $V/run.log"
+  {
+  echo; echo "==================== 11. projection kernels, proj_cuf=.true. (Nsight Compute, rank 0, 1 step) ===================="
+  grep -E 'proj_cuf|WARNING' run.log
+  if [ -f rank0.ncu-rep ]; then
+    $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
+    python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
+  else
+    echo "no report: see $V/run.log"; grep -iE 'error|==ERROR==' run.log | sort -u | head -5
+  fi
+  } >> $SUM
 fi
 
 echo "done: send $SUM"
