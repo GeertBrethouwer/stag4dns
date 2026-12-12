@@ -112,6 +112,9 @@ module mod_param
   logical :: mom_cuf = .false.
   ! equations done by the CUDA Fortran kernels with mom_cuf (any of the letters u, v, w)
   character(len=3) :: mom_cuf_eqs = 'uvw'
+  ! mom_cuf_u2 (test): the u-equation by mom_u2_kernel (two adjacent y-rows per thread) instead of
+  ! mom_u_kernel (same results)
+  logical :: mom_cuf_u2 = .false.
   ! stag4dns extension (test): the scalar right-hand side (scalar_rhs) by a CUDA Fortran kernel
   ! (mod_cuf.F90; only with CUF=1)
   logical :: scal_cuf = .false.
@@ -167,7 +170,7 @@ contains
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
                         cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split, mom_cuf, &
                         mom_cuf_eqs, scal_cuf, proj_cuf, &
-                        proj_cuf_ty, proj_cuf_div
+                        proj_cuf_ty, proj_cuf_div, mom_cuf_u2
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -278,6 +281,8 @@ contains
     end if
     if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
     if (mom_cuf) write(*,'(3a)') '  momentum equations ', trim(mom_cuf_eqs), ': CUDA Fortran kernels of mod_cuf (mom_cuf)'
+    if (mom_cuf .and. mom_cuf_u2 .and. index(mom_cuf_eqs, 'u') > 0) &
+      write(*,'(a)') '  u-equation: two y-rows per thread (mom_u2_kernel, mom_cuf_u2)'
     if (scal_cuf) write(*,'(a)') '  scalar right-hand side: CUDA Fortran kernel of mod_cuf (scal_cuf)'
     if (proj_cuf) then
       if (proj_cuf_div) then

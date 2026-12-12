@@ -34,7 +34,8 @@ module mod_rhs
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs, proj_cuf, proj_cuf_ty, proj_cuf_div
+  use mod_param, only: zmarch, kchunk, mom_split, mom_cuf, mom_cuf_eqs, proj_cuf, proj_cuf_ty, proj_cuf_div, &
+                       mom_cuf_u2
 #ifdef _CUF
   use mod_cuf, only: mom_u_cuf, mom_v_cuf, mom_w_cuf, div_cuf, corr_cuf
 #endif
@@ -159,7 +160,8 @@ contains
 #ifdef _CUF
       !$acc host_data use_device(u, v, w, p, ru, ruo, hc, lyu, lyu_bc)
       call mom_u_cuf(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl_, ny_, nzl_, jlo, jhi, kchunk, mode, &
-                     idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+                     idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx, &
+                     merge(2, 1, mom_cuf_u2))
       !$acc end host_data
 #endif
     else if (mom_split) then

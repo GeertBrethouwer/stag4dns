@@ -23,8 +23,9 @@
 #   MAXREGS     register limits of the momentum kernels to compare (make RHS_MAXREG=..., default "0";
 #               0 = no limit; "" = no comparison)
 #   LOOPS       loop orders to compare: &parallel items, several joined by commas (default
-#               "kchunk=16 kchunk=16,mom_cuf=.true."; kchunk=0 means
-#               zmarch=.false.; zmarch=.true. also possible; mom_split/mom_cuf=.false. unless given;
+#               "kchunk=16 kchunk=16,mom_cuf=.true. kchunk=16,mom_cuf=.true.,mom_cuf_u2=.true."; kchunk=0
+#               means zmarch=.false.; zmarch=.true. also possible; mom_split/mom_cuf/mom_cuf_u2=.false.
+#               unless given;
 #               items with mom_cuf run with the CUF=1 build, see CUF; mom_cuf_eqs (default uvw) chooses
 #               the equations done by the CUDA kernels)
 #   VAR_KERNELS, VAR_COUNT   kernels and launches measured per variant (default 'mom_core|mod_cuf', 9: u, v, w
@@ -71,7 +72,7 @@ NSTEP_TR=${NSTEP_TR:-10}
 NCU_COUNT=${NCU_COUNT:-30}
 NCU_SET=${NCU_SET:-full}
 MAXREGS=${MAXREGS-0}
-LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_cuf=.true.}
+LOOPS=${LOOPS-kchunk=16 kchunk=16,mom_cuf=.true. kchunk=16,mom_cuf=.true.,mom_cuf_u2=.true.}
 MOM_SPLIT=${MOM_SPLIT-.false.}
 NSCAL=${NSCAL-2}
 CUF=${CUF:-1}
@@ -157,7 +158,7 @@ mknml() {   # mknml <dir> <nstep>
   python3 $S4/tools/nml_set.py $RUN/input.nml $1/input.nml time:nstep=$2 "init:restart_file='$RF'" \
     "output:data_dir='data'" output:iout_restart=0 output:iout_save_stats=0 output:iout_samples=0 \
     output:tout_samples=0.0 output:iout_field=0 output:timing=.true. output:timing_sync=.true. \
-    parallel:mom_cuf=.false. parallel:scal_cuf=.false. parallel:proj_cuf=.false.
+    parallel:mom_cuf=.false. parallel:scal_cuf=.false. parallel:proj_cuf=.false. parallel:mom_cuf_u2=.false.
 }
 mknml $OUT/nsys $NSTEP_NSYS
 mknml $OUT/ncu 1
@@ -276,6 +277,7 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
     case ,$z, in *,kchunk=*) zz="parallel:zmarch=.false." ;; *) zz="parallel:kchunk=0" ;; esac
     case ,$z, in *,mom_split=*) ;; *) zz="$zz parallel:mom_split=.false." ;; esac
     case ,$z, in *,mom_cuf=*) ;; *) zz="$zz parallel:mom_cuf=.false." ;; esac
+    case ,$z, in *,mom_cuf_u2=*) ;; *) zz="$zz parallel:mom_cuf_u2=.false." ;; esac
     B=$OUT/bin/stag4dns_r$r
     case ,$z, in *,mom_cuf=.true.,*)
       [ -n "$XC" ] || { echo "== variant $z skipped (no CUF build)"; continue; }
@@ -303,7 +305,7 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
         $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
         python3 $S4/tools/ncu_stalls.py raw_all.csv 'mod_cuf' $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
         $NCU -i rank0.ncu-rep --page details > details.txt 2>&1
-        for kn in mom_u_kernel mom_v_kernel mom_w_kernel; do
+        for kn in mom_u_kernel mom_u2_kernel mom_v_kernel mom_w_kernel; do
           grep -q $kn details.txt || continue
           echo "  $kn:"
           grep -A200 $kn details.txt | grep -E 'Registers Per Thread|Static Shared|Achieved Occupancy|Theoretical Occupancy|Local Memory' | head -5
@@ -415,12 +417,13 @@ if [ -n "$NSCAL" ]; then
   printf '%-6s %12s %12s %12s %12s\n' nscal "s/step" "scalars" "rhs" "implicit_y"
   } >> $SUM
   for n in $NSCAL; do
-    for c in acc cuf all prj; do
+    for c in acc cuf all prj pu2; do
       [ $c != acc ] && [ -z "$XC" ] && continue
       V=$OUT/scal_$n; B=$X; lab=$n
       [ $c = cuf ] && { V=$OUT/scal_${n}_cuf; B=$XC; lab="$n,cuf"; }
       [ $c = all ] && { V=$OUT/scal_${n}_all; B=$XC; lab="$n,all"; }
       [ $c = prj ] && { V=$OUT/scal_${n}_prj; B=$XC; lab="$n,prj"; }
+      [ $c = pu2 ] && { V=$OUT/scal_${n}_pu2; B=$XC; lab="$n,pu2"; }
       mkdir -p $V/data; cd $V
       mknml $V $NSTEP_TR
       python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
@@ -429,6 +432,9 @@ if [ -n "$NSCAL" ]; then
                         parallel:mom_cuf=.true. parallel:mom_split=.false.
       [ $c = prj ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
                         parallel:mom_cuf=.true. parallel:mom_split=.false. parallel:proj_cuf=.true.
+      [ $c = pu2 ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
+                        parallel:mom_cuf=.true. parallel:mom_split=.false. parallel:proj_cuf=.true. \
+                        parallel:mom_cuf_u2=.true.
       echo "== nscal=$n ($c)"
       srun --mpi=pmix env $NCCL_TASK_ENV $B > run.log 2>&1
       echo "  exit code $?; $V/run.log"
@@ -442,7 +448,7 @@ if [ -n "$NSCAL" ]; then
   {
   echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.;"
   echo " n,cuf: CUF=1 build with scal_cuf=.true.; n,all: also mom_cuf=.true.; n,prj: also proj_cuf=.true.,"
-  echo " all CUDA kernels, the production settings)"
+  echo " all CUDA kernels, the production settings; n,pu2: also mom_cuf_u2=.true., u kernel with two rows per thread)"
   for n in $NSCAL; do
     echo "---- timers, nscal=$n"
     sed -n '/^ name /,/^ ----/p' $OUT/scal_$n/run.log | grep -v '^ ----'
@@ -466,6 +472,13 @@ if [ -n "$NSCAL" ]; then
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_prj/run.log | tail -1)"
       echo "  same step, n,all: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_all/run.log | tail -1)"
       grep -E 'cuf check|_cuf: launch|WARNING' $OUT/scal_${n}_prj/run.log | sed 's/^/  /'
+    fi
+    if [ -f $OUT/scal_${n}_pu2/run.log ]; then
+      echo "---- timers, nscal=$n, production settings and mom_cuf_u2=.true."
+      sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_pu2/run.log | grep -v '^ ----'
+      echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_pu2/run.log | tail -1)"
+      echo "  same step, n,prj: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_prj/run.log | tail -1)"
+      grep -E 'cuf check|_cuf: launch|mom_cuf_u2|WARNING' $OUT/scal_${n}_pu2/run.log | sed 's/^/  /'
     fi
   done
   } >> $SUM

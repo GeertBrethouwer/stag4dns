@@ -34,6 +34,9 @@
 !      at most one halo face per thread); w(k-3..k+3) in registers, p(k-1..k+2) of each thread in a
 !      shared-memory ring (fewer registers: 128 at most, launch bound)
 !
+! mom_u2_kernel (switch mom_cuf_u2): mom_u_kernel with two adjacent rows of the tile per thread
+! (TX x TY/2 threads; same shared memory and arithmetic).
+!
 ! div_kernel, corr_kernel (switch proj_cuf): divergence of u* and the velocity correction of the
 ! incremental projection (mod_rhs: divergence, correct_vel and the update p = p + phi), same tiling,
 ! tile height 16 or 8 (proj_cuf_ty; src/proj_kernels.inc is compiled once for each).
@@ -205,12 +208,229 @@ contains
     end do
   end subroutine mom_u_kernel
   !
+  ! mom_u2_kernel (switch mom_cuf_u2): the u-equation as mom_u_kernel (same tile of TX x TY points, same
+  ! shared memory, same arithmetic), but with TX x TY/2 threads that compute two adjacent rows each
+  ! (tile rows ja = 2 tj - 1 and jb = 2 tj): the y-stencils of the two points overlap in shared memory,
+  ! and the per-point costs of the barriers, loop and indices are halved. Tile loads: each thread loads
+  ! the rows tj + 8 s (s = 0, 1, 2) of the tile arrays (instead of tj, tj + TY of mom_u_kernel).
+  ! Launch bound (256, U2MINB): U2MINB = 2 (default) caps the registers at 128 as for mom_u_kernel
+  ! (two blocks of 8 warps per SM); build with DEFINES=-DU2MINB=1 to allow up to 255 (one block per SM).
+#ifndef U2MINB
+#define U2MINB 2
+#endif
+  attributes(global) launch_bounds(256, U2MINB) subroutine mom_u2_kernel(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, &
+      nxl, ny, nzl, jlo, jhi, kc, mode, idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+    integer,  value :: nxl, ny, nzl, jlo, jhi, kc, mode
+    real(rp), value :: idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx
+    real(rp), device, intent(in)    :: u(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), device, intent(in)    :: v(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), device, intent(in)    :: w(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), device, intent(in)    :: p(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), device, intent(inout) :: ru(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), device, intent(inout) :: ruo(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    real(rp), device, intent(in)    :: hc(jlo:jhi), lyu(-nbmax:nbmax, 1:ny), lyu_bc(2, 1:ny)
+    integer,  parameter :: TH = TY/2          ! thread rows; tile rows 1..TY = 2*TH
+    real(rp), shared :: su(-2:TX+3, 1-HY:TY+HY), sv(0:TX+2, -1:TY+1), sg(1:TX, -1:TY+1)
+    real(rp), shared :: sw(0:TX+2, 1:TY), sp(0:TX+2, 1:TY), sl(-nbmax:nbmax, 1:TY)
+    integer  :: ti, tj, i0, j0, i, ic, k, ks, ke, m, ja, jb, jga, jgb, jca, jcb
+    integer  :: gx1, gx2, gc1, gc2, gu1, gu2, gu3, gv1, gv2, gv3, ge1, ge2
+    logical  :: acta, actb, fused, xu2, xv2, yv3
+    real(rp) :: qa1, qa2, qa3, qb1, qb2, qb3, qc1, qc2, qc3, qd1, qd2, qd3
+    real(rp) :: qw1, qw2, qw3, qw4, qp1, qp2, qp3, qp4, qna, qnb, qoa, qob, roa, rob
+    real(rp) :: am3, am2, am1, a0, ap1, ap2, ap3, awm2, awm1, aw0, awp1, hca, vba
+    real(rp) :: bm3, bm2, bm1, b0, bp1, bp2, bp3, bwm2, bwm1, bw0, bwp1, hcb, vbb
+    real(rp) :: fm3, fm1, fp1, fp3, cx, cy, cz, cnv, vl, lap, rn
+    !
+    ti = threadIdx%x; tj = threadIdx%y
+    i0 = (blockIdx%x-1)*TX; j0 = (blockIdx%y-1)*TY
+    i = i0+ti; ja = 2*tj-1; jb = 2*tj; jga = j0+ja; jgb = j0+jb
+    ks = (blockIdx%z-1)*kc + 1; ke = min(ks+kc-1, nzl)
+    acta = (i <= nxl .and. jga <= ny); actb = (i <= nxl .and. jgb <= ny)
+    fused = (mode == 1)
+    ic = min(i, nxl); jca = min(jga, ny); jcb = min(jgb, ny)
+    ! tile entries loaded by this thread: su (ti-3 [+TX if xu2], tj-HY+8s, s = 0..2),
+    ! sv (ti-1 [+TX if xv2], tj-2+8s, s = 0, 1 [, 2 if yv3]), sw and sp (ti-1 [+TX if xv2], tj+8s, s = 0, 1)
+    xu2 = (ti-3+TX <= TX+3); xv2 = (ti-1+TX <= TX+2); yv3 = (tj-2+2*TH <= TY+1)
+    gx1 = min(i0+ti-3, nxl+ng); gx2 = min(i0+ti-3+TX, nxl+ng)
+    gc1 = min(i0+ti-1, nxl+ng); gc2 = min(i0+ti-1+TX, nxl+ng)
+    gu1 = min(j0+tj-HY, jhi); gu2 = min(j0+tj-HY+TH, jhi); gu3 = min(j0+tj-HY+2*TH, jhi)
+    gv1 = min(j0+tj-2, jhi);  gv2 = min(j0+tj-2+TH, jhi);  gv3 = min(j0+tj-2+2*TH, jhi)
+    ge1 = min(j0+tj, jhi);    ge2 = min(j0+tj+TH, jhi)
+    qb1 = 0; qb2 = 0; qb3 = 0; qc3 = 0; qd1 = 0; qd2 = 0; qd3 = 0
+    qw2 = 0; qw4 = 0; qp1 = 0; qp2 = 0; qp3 = 0; qp4 = 0; qoa = 0; qob = 0
+    if (ti <= 2*nbmax+1) then
+      sl(ti-1-nbmax, tj)    = lyu(ti-1-nbmax, min(j0+tj, ny))
+      sl(ti-1-nbmax, tj+TH) = lyu(ti-1-nbmax, min(j0+tj+TH, ny))
+    end if
+    hca = hc(jca); hcb = hc(jcb)
+    vba = lyu_bc(1,jca)*uwb + lyu_bc(2,jca)*uwt
+    vbb = lyu_bc(1,jcb)*uwb + lyu_bc(2,jcb)*uwt
+    am3 = 0; awm2 = 0; bm3 = 0; bwm2 = 0
+    am2 = u(ic,jca,ks-3); am1 = u(ic,jca,ks-2); a0 = u(ic,jca,ks-1)
+    ap1 = u(ic,jca,ks);   ap2 = u(ic,jca,ks+1); ap3 = u(ic,jca,ks+2)
+    bm2 = u(ic,jcb,ks-3); bm1 = u(ic,jcb,ks-2); b0 = u(ic,jcb,ks-1)
+    bp1 = u(ic,jcb,ks);   bp2 = u(ic,jcb,ks+1); bp3 = u(ic,jcb,ks+2)
+    awm1 = b1*(w(ic,jca,ks-2)+w(ic+1,jca,ks-2)) - b3*(w(ic-1,jca,ks-2)+w(ic+2,jca,ks-2))
+    aw0  = b1*(w(ic,jca,ks-1)+w(ic+1,jca,ks-1)) - b3*(w(ic-1,jca,ks-1)+w(ic+2,jca,ks-1))
+    awp1 = b1*(w(ic,jca,ks  )+w(ic+1,jca,ks  )) - b3*(w(ic-1,jca,ks  )+w(ic+2,jca,ks  ))
+    bwm1 = b1*(w(ic,jcb,ks-2)+w(ic+1,jcb,ks-2)) - b3*(w(ic-1,jcb,ks-2)+w(ic+2,jcb,ks-2))
+    bw0  = b1*(w(ic,jcb,ks-1)+w(ic+1,jcb,ks-1)) - b3*(w(ic-1,jcb,ks-1)+w(ic+2,jcb,ks-1))
+    bwp1 = b1*(w(ic,jcb,ks  )+w(ic+1,jcb,ks  )) - b3*(w(ic-1,jcb,ks  )+w(ic+2,jcb,ks  ))
+    ! loads of plane ks
+    qna = u(ic,jca,ks+3); qnb = u(ic,jcb,ks+3)
+    qa1 = u(gx1,gu1,ks); qa2 = u(gx1,gu2,ks); qa3 = u(gx1,gu3,ks)
+    if (xu2) then
+      qb1 = u(gx2,gu1,ks); qb2 = u(gx2,gu2,ks); qb3 = u(gx2,gu3,ks)
+    end if
+    qc1 = v(gc1,gv1,ks); qc2 = v(gc1,gv2,ks)
+    if (yv3) qc3 = v(gc1,gv3,ks)
+    if (xv2) then
+      qd1 = v(gc2,gv1,ks); qd2 = v(gc2,gv2,ks)
+      if (yv3) qd3 = v(gc2,gv3,ks)
+    end if
+    qw1 = w(gc1,ge1,ks+1); qw3 = w(gc1,ge2,ks+1)
+    if (xv2) then
+      qw2 = w(gc2,ge1,ks+1); qw4 = w(gc2,ge2,ks+1)
+    end if
+    if (fused) then
+      qp1 = p(gc1,ge1,ks); qp3 = p(gc1,ge2,ks)
+      if (xv2) then
+        qp2 = p(gc2,ge1,ks); qp4 = p(gc2,ge2,ks)
+      end if
+      qoa = ruo(ic,jca,ks); qob = ruo(ic,jcb,ks)
+    end if
+    !
+    do k = ks, ke
+      call syncthreads()      ! the previous plane is no longer read
+      su(ti-3,tj-HY) = qa1; su(ti-3,tj-HY+TH) = qa2; su(ti-3,tj-HY+2*TH) = qa3
+      if (xu2) then
+        su(ti-3+TX,tj-HY) = qb1; su(ti-3+TX,tj-HY+TH) = qb2; su(ti-3+TX,tj-HY+2*TH) = qb3
+      end if
+      sv(ti-1,tj-2) = qc1; sv(ti-1,tj-2+TH) = qc2
+      if (yv3) sv(ti-1,tj-2+2*TH) = qc3
+      if (xv2) then
+        sv(ti-1+TX,tj-2) = qd1; sv(ti-1+TX,tj-2+TH) = qd2
+        if (yv3) sv(ti-1+TX,tj-2+2*TH) = qd3
+      end if
+      sw(ti-1,tj) = qw1; sw(ti-1,tj+TH) = qw3
+      sp(ti-1,tj) = qp1; sp(ti-1,tj+TH) = qp3
+      if (xv2) then
+        sw(ti-1+TX,tj) = qw2; sw(ti-1+TX,tj+TH) = qw4
+        sp(ti-1+TX,tj) = qp2; sp(ti-1+TX,tj+TH) = qp4
+      end if
+      am3 = am2; am2 = am1; am1 = a0; a0 = ap1; ap1 = ap2; ap2 = ap3; ap3 = qna
+      bm3 = bm2; bm2 = bm1; bm1 = b0; b0 = bp1; bp1 = bp2; bp2 = bp3; bp3 = qnb
+      roa = qoa; rob = qob
+      call syncthreads()
+      ! issue the loads of plane k+1 (used in the next pass)
+      if (k < ke) then
+        qna = u(ic,jca,k+4); qnb = u(ic,jcb,k+4)
+        qa1 = u(gx1,gu1,k+1); qa2 = u(gx1,gu2,k+1); qa3 = u(gx1,gu3,k+1)
+        if (xu2) then
+          qb1 = u(gx2,gu1,k+1); qb2 = u(gx2,gu2,k+1); qb3 = u(gx2,gu3,k+1)
+        end if
+        qc1 = v(gc1,gv1,k+1); qc2 = v(gc1,gv2,k+1)
+        if (yv3) qc3 = v(gc1,gv3,k+1)
+        if (xv2) then
+          qd1 = v(gc2,gv1,k+1); qd2 = v(gc2,gv2,k+1)
+          if (yv3) qd3 = v(gc2,gv3,k+1)
+        end if
+        qw1 = w(gc1,ge1,k+2); qw3 = w(gc1,ge2,k+2)
+        if (xv2) then
+          qw2 = w(gc2,ge1,k+2); qw4 = w(gc2,ge2,k+2)
+        end if
+        if (fused) then
+          qp1 = p(gc1,ge1,k+1); qp3 = p(gc1,ge2,k+1)
+          if (xv2) then
+            qp2 = p(gc2,ge1,k+1); qp4 = p(gc2,ge2,k+1)
+          end if
+          qoa = ruo(ic,jca,k+1); qob = ruo(ic,jcb,k+1)
+        end if
+      end if
+      ! v interpolated in x at the y-faces of the tile (each face once): the rows of sv loaded by this thread
+      sg(ti,tj-2) = b1*(sv(ti,tj-2)+sv(ti+1,tj-2)) - b3*(sv(ti-1,tj-2)+sv(ti+2,tj-2))
+      sg(ti,tj-2+TH) = b1*(sv(ti,tj-2+TH)+sv(ti+1,tj-2+TH)) - b3*(sv(ti-1,tj-2+TH)+sv(ti+2,tj-2+TH))
+      if (yv3) sg(ti,tj-2+2*TH) = b1*(sv(ti,tj-2+2*TH)+sv(ti+1,tj-2+2*TH)) &
+                                - b3*(sv(ti-1,tj-2+2*TH)+sv(ti+2,tj-2+2*TH))
+      call syncthreads()
+      ! ---------------- plane k, row ja
+      awm2 = awm1; awm1 = aw0; aw0 = awp1
+      awp1 = b1*(sw(ti,ja)+sw(ti+1,ja)) - b3*(sw(ti-1,ja)+sw(ti+2,ja))
+      fm3 = b1*(su(ti-2,ja)+su(ti-1,ja)) - b3*(su(ti-3,ja)+su(ti  ,ja))
+      fm1 = b1*(su(ti-1,ja)+su(ti  ,ja)) - b3*(su(ti-2,ja)+su(ti+1,ja))
+      fp1 = b1*(su(ti  ,ja)+su(ti+1,ja)) - b3*(su(ti-1,ja)+su(ti+2,ja))
+      fp3 = b1*(su(ti+1,ja)+su(ti+2,ja)) - b3*(su(ti  ,ja)+su(ti+3,ja))
+      cx = a1*(fp1*(a0+su(ti+1,ja)) - fm1*(su(ti-1,ja)+a0)) &
+         - a3*(fp3*(a0+su(ti+3,ja)) - fm3*(su(ti-3,ja)+a0))
+      cx = 0.5_rp*cx*idx
+      fm3 = sg(ti,ja-2); fm1 = sg(ti,ja-1); fp1 = sg(ti,ja); fp3 = sg(ti,ja+1)
+      cy = a1*(fp1*(a0+su(ti,ja+1)) - fm1*(su(ti,ja-1)+a0)) &
+         - a3*(fp3*(a0+su(ti,ja+3)) - fm3*(su(ti,ja-3)+a0))
+      cy = 0.5_rp*cy/hca
+      cz = a1*(aw0*(a0+ap1) - awm1*(am1+a0)) - a3*(awp1*(a0+ap3) - awm2*(am3+a0))
+      cz = 0.5_rp*cz*idz
+      cnv = cx+cy+cz
+      vl = 0._rp
+      do m = -nbmax, nbmax
+        vl = vl + sl(m,ja)*su(ti,ja+m)
+      end do
+      lap = (l0*a0 + l1*(su(ti+1,ja)+su(ti-1,ja)) + l2*(su(ti+2,ja)+su(ti-2,ja)) &
+             + l3*(su(ti+3,ja)+su(ti-3,ja)))*idx2 &
+          + (l0*a0 + l1*(ap1+am1) + l2*(ap2+am2) + l3*(ap3+am3))*idz2 + yvis*(vl + vba)
+      rn = -cnv + nu*lap + fx
+      if (acta) then
+        if (fused) then
+          ru(i,jga,k) = a0 + gdt*rn + zdt*roa + cexp*vl + ctot*vba &
+                      - pgx*(a1*(sp(ti+1,ja)-sp(ti,ja)) - a3*(sp(ti+2,ja)-sp(ti-1,ja)))
+          ruo(i,jga,k) = rn
+        else
+          ru(i,jga,k) = rn
+        end if
+      end if
+      ! ---------------- plane k, row jb
+      bwm2 = bwm1; bwm1 = bw0; bw0 = bwp1
+      bwp1 = b1*(sw(ti,jb)+sw(ti+1,jb)) - b3*(sw(ti-1,jb)+sw(ti+2,jb))
+      fm3 = b1*(su(ti-2,jb)+su(ti-1,jb)) - b3*(su(ti-3,jb)+su(ti  ,jb))
+      fm1 = b1*(su(ti-1,jb)+su(ti  ,jb)) - b3*(su(ti-2,jb)+su(ti+1,jb))
+      fp1 = b1*(su(ti  ,jb)+su(ti+1,jb)) - b3*(su(ti-1,jb)+su(ti+2,jb))
+      fp3 = b1*(su(ti+1,jb)+su(ti+2,jb)) - b3*(su(ti  ,jb)+su(ti+3,jb))
+      cx = a1*(fp1*(b0+su(ti+1,jb)) - fm1*(su(ti-1,jb)+b0)) &
+         - a3*(fp3*(b0+su(ti+3,jb)) - fm3*(su(ti-3,jb)+b0))
+      cx = 0.5_rp*cx*idx
+      fm3 = sg(ti,jb-2); fm1 = sg(ti,jb-1); fp1 = sg(ti,jb); fp3 = sg(ti,jb+1)
+      cy = a1*(fp1*(b0+su(ti,jb+1)) - fm1*(su(ti,jb-1)+b0)) &
+         - a3*(fp3*(b0+su(ti,jb+3)) - fm3*(su(ti,jb-3)+b0))
+      cy = 0.5_rp*cy/hcb
+      cz = a1*(bw0*(b0+bp1) - bwm1*(bm1+b0)) - a3*(bwp1*(b0+bp3) - bwm2*(bm3+b0))
+      cz = 0.5_rp*cz*idz
+      cnv = cx+cy+cz
+      vl = 0._rp
+      do m = -nbmax, nbmax
+        vl = vl + sl(m,jb)*su(ti,jb+m)
+      end do
+      lap = (l0*b0 + l1*(su(ti+1,jb)+su(ti-1,jb)) + l2*(su(ti+2,jb)+su(ti-2,jb)) &
+             + l3*(su(ti+3,jb)+su(ti-3,jb)))*idx2 &
+          + (l0*b0 + l1*(bp1+bm1) + l2*(bp2+bm2) + l3*(bp3+bm3))*idz2 + yvis*(vl + vbb)
+      rn = -cnv + nu*lap + fx
+      if (actb) then
+        if (fused) then
+          ru(i,jgb,k) = b0 + gdt*rn + zdt*rob + cexp*vl + ctot*vbb &
+                      - pgx*(a1*(sp(ti+1,jb)-sp(ti,jb)) - a3*(sp(ti+2,jb)-sp(ti-1,jb)))
+          ruo(i,jgb,k) = rn
+        else
+          ru(i,jgb,k) = rn
+        end if
+      end if
+    end do
+  end subroutine mom_u2_kernel
+  !
   ! launch on the stream of the synchronous OpenACC constructs (ordered with the OpenACC kernels);
   ! called inside !$acc host_data use_device(u, v, w, p, ru, ruo, hc, lyu, lyu_bc)
+  ! upt: points per thread, 1 (mom_u_kernel) or 2 (mom_u2_kernel, two adjacent rows per thread)
   subroutine mom_u_cuf(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl, ny, nzl, jlo, jhi, kchunk, mode, &
-                       idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+                       idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx, upt)
     use openacc, only: acc_get_cuda_stream, acc_async_sync
-    integer,  intent(in) :: nxl, ny, nzl, jlo, jhi, kchunk, mode
+    integer,  intent(in) :: nxl, ny, nzl, jlo, jhi, kchunk, mode, upt
     real(rp), intent(in) :: idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx
     real(rp), device :: u(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), v(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     real(rp), device :: w(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng), p(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
@@ -221,10 +441,16 @@ contains
     integer :: kc, ierr
     kc = kchunk; if (kc <= 1) kc = 16
     st = acc_get_cuda_stream(acc_async_sync)
-    tblock = dim3(TX, TY, 1)
     grid = dim3((nxl+TX-1)/TX, (ny+TY-1)/TY, (nzl+kc-1)/kc)
-    call mom_u_kernel<<<grid, tblock, 0, st>>>(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl, ny, nzl, jlo, jhi, &
-      kc, mode, idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+    if (upt == 2) then
+      tblock = dim3(TX, TY/2, 1)
+      call mom_u2_kernel<<<grid, tblock, 0, st>>>(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl, ny, nzl, jlo, jhi, &
+        kc, mode, idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+    else
+      tblock = dim3(TX, TY, 1)
+      call mom_u_kernel<<<grid, tblock, 0, st>>>(u, v, w, p, ru, ruo, hc, lyu, lyu_bc, nxl, ny, nzl, jlo, jhi, &
+        kc, mode, idx, idz, idx2, idz2, nu, fx, uwb, uwt, yvis, gdt, zdt, cexp, ctot, pgx)
+    end if
     if (.not. launched) then
       launched = .true.
       ierr = cudaGetLastError()
