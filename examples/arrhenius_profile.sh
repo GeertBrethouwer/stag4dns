@@ -44,6 +44,10 @@
 #               joined by commas, "default" = none), NSTEP_TR steps each; default "" = no section 8
 #               (profile of 8 Dec 2026: P2P chunk size and channel numbers make no difference), e.g.
 #               NCCL_TUNE="default NCCL_P2P_NVL_CHUNKSIZE=1048576 NCCL_MIN_P2P_NCHANNELS=16"
+#   P2P_MB      sizes (MB per rank) of the GPU exchange benchmark tools/p2p_bench.c in section 12 (default
+#               "2016 504 126": one whole slab transpose of the production case, a quarter (tr_chunks = 4),
+#               a sixteenth; "" = no section 12)
+#   PROJ_TYS    tile heights of the projection kernels measured in section 11 (default 8)
 #   TR_CHUNKS   values of tr_chunks (&parallel, pieces of the slab transposes) to time in section 6
 #               (default "1 2 4 8"; "" = none); NSTEP_TR steps each (default 10)
 # The variants are measured with Nsight Compute (one 1-step run each, rank 0) in section 5; sections 1-3 are
@@ -153,8 +157,7 @@ mknml() {   # mknml <dir> <nstep>
   python3 $S4/tools/nml_set.py $RUN/input.nml $1/input.nml time:nstep=$2 "init:restart_file='$RF'" \
     "output:data_dir='data'" output:iout_restart=0 output:iout_save_stats=0 output:iout_samples=0 \
     output:tout_samples=0.0 output:iout_field=0 output:timing=.true. output:timing_sync=.true. \
-    parallel:mom_cuf=.false. parallel:scal_cuf=.false. parallel:proj_cuf=.false. parallel:proj_cuf_ty=16 \
-    parallel:proj_cuf_div=.true.
+    parallel:mom_cuf=.false. parallel:scal_cuf=.false. parallel:proj_cuf=.false.
 }
 mknml $OUT/nsys $NSTEP_NSYS
 mknml $OUT/ncu 1
@@ -412,13 +415,12 @@ if [ -n "$NSCAL" ]; then
   printf '%-6s %12s %12s %12s %12s\n' nscal "s/step" "scalars" "rhs" "implicit_y"
   } >> $SUM
   for n in $NSCAL; do
-    for c in acc cuf all prj prj8; do
+    for c in acc cuf all prj; do
       [ $c != acc ] && [ -z "$XC" ] && continue
       V=$OUT/scal_$n; B=$X; lab=$n
       [ $c = cuf ] && { V=$OUT/scal_${n}_cuf; B=$XC; lab="$n,cuf"; }
       [ $c = all ] && { V=$OUT/scal_${n}_all; B=$XC; lab="$n,all"; }
       [ $c = prj ] && { V=$OUT/scal_${n}_prj; B=$XC; lab="$n,prj"; }
-      [ $c = prj8 ] && { V=$OUT/scal_${n}_prj8; B=$XC; lab="$n,prj8"; }
       mkdir -p $V/data; cd $V
       mknml $V $NSTEP_TR
       python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
@@ -427,9 +429,6 @@ if [ -n "$NSCAL" ]; then
                         parallel:mom_cuf=.true. parallel:mom_split=.false.
       [ $c = prj ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
                         parallel:mom_cuf=.true. parallel:mom_split=.false. parallel:proj_cuf=.true.
-      [ $c = prj8 ] && python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:scal_cuf=.true. \
-                        parallel:mom_cuf=.true. parallel:mom_split=.false. parallel:proj_cuf=.true. \
-                        parallel:proj_cuf_ty=8
       echo "== nscal=$n ($c)"
       srun --mpi=pmix env $NCCL_TASK_ENV $B > run.log 2>&1
       echo "  exit code $?; $V/run.log"
@@ -443,7 +442,7 @@ if [ -n "$NSCAL" ]; then
   {
   echo "(s per step, average over the ranks; without scalars see section 7, mom_split=.false.;"
   echo " n,cuf: CUF=1 build with scal_cuf=.true.; n,all: also mom_cuf=.true.; n,prj: also proj_cuf=.true.,"
-  echo " all CUDA kernels; n,prj8: the same with proj_cuf_ty=8, projection kernels in tiles of 32 x 8)"
+  echo " all CUDA kernels, the production settings)"
   for n in $NSCAL; do
     echo "---- timers, nscal=$n"
     sed -n '/^ name /,/^ ----/p' $OUT/scal_$n/run.log | grep -v '^ ----'
@@ -467,12 +466,6 @@ if [ -n "$NSCAL" ]; then
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_prj/run.log | tail -1)"
       echo "  same step, n,all: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_all/run.log | tail -1)"
       grep -E 'cuf check|_cuf: launch|WARNING' $OUT/scal_${n}_prj/run.log | sed 's/^/  /'
-    fi
-    if [ -f $OUT/scal_${n}_prj8/run.log ]; then
-      echo "---- timers, nscal=$n, all CUDA kernels, proj_cuf_ty=8"
-      sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_prj8/run.log | grep -E '^ name|proj:|projection|^ step'
-      echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_prj8/run.log | tail -1)"
-      grep -E 'proj_cuf|_cuf: launch|WARNING' $OUT/scal_${n}_prj8/run.log | sed 's/^/  /'
     fi
   done
   } >> $SUM
@@ -575,12 +568,13 @@ if [ -n "$IMPLB" ]; then
 fi
 
 # ---- 11. projection kernels (proj_cuf): Nsight Compute of 1-step runs of the CUF=1 build, rank 0, for the
-#      tile heights 16 and 8 (proj_cuf_ty): the CUDA kernels div_kernel(8) and corr_kernel(8) and the
+#      tile heights in PROJ_TYS (default 8, the default of proj_cuf_ty): the CUDA kernels div_kernel(8),
+#      corr_kernel(8) and the
 #      OpenACC kernels of the projection (the first call of each CUDA kernel also runs the OpenACC code,
 #      for the check)
 if [ -n "$NCU" ] && [ -n "$XC" ]; then
   echo >> $SUM; echo "==================== 11. projection kernels, proj_cuf=.true. (Nsight Compute, rank 0, 1 step) ====================" >> $SUM
-  for t in 16 8; do
+  for t in ${PROJ_TYS:-8}; do
     V=$OUT/proj_ncu_$t; mkdir -p $V/data; cd $V
     mknml $V 1
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml parallel:proj_cuf=.true. parallel:proj_cuf_ty=$t
@@ -600,6 +594,25 @@ if [ -n "$NCU" ] && [ -n "$XC" ]; then
     fi
     } >> $SUM
   done
+fi
+
+# ---- 12. exchange bandwidth between the GPUs (tools/p2p_bench.c): NCCL send/receive as in the slab
+#      transposes against direct copies into the other GPUs (CUDA IPC, copy engines) and a copy within a GPU
+P2P_MB=${P2P_MB-2016 504 126}
+if [ -n "$P2P_MB" ]; then
+  echo >> $SUM; echo "==================== 12. GPU exchange bandwidth (tools/p2p_bench.c, all-to-all of 4 ranks) ====================" >> $SUM
+  PB=$OUT/bin/p2p_bench
+  if mpicc -O2 -cuda -cudalib=nccl $S4/tools/p2p_bench.c -o $PB > $OUT/build_p2p.log 2>&1 || \
+     { mpicc -O2 -c $S4/tools/p2p_bench.c -o $OUT/p2p_bench.o && \
+       mpifort -cuda -cudalib=nccl -Mnomain $OUT/p2p_bench.o -o $PB; } >> $OUT/build_p2p.log 2>&1; then
+    mkdir -p $OUT/p2p; cd $OUT/p2p
+    echo "== p2p_bench $P2P_MB"
+    srun --mpi=pmix env $NCCL_TASK_ENV $PB $P2P_MB > run.log 2>&1
+    echo "  exit code $?; $OUT/p2p/run.log"
+    { grep -vE '^ *$' run.log | grep -vE 'NCCL INFO' | head -40; } >> $SUM
+  else
+    { echo "build of p2p_bench FAILED ($OUT/build_p2p.log):"; tail -20 $OUT/build_p2p.log; } >> $SUM
+  fi
 fi
 
 echo "done: send $SUM"

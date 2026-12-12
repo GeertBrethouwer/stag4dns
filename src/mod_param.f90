@@ -119,8 +119,9 @@ module mod_param
   ! CUDA Fortran kernels (mod_cuf.F90; only with CUF=1)
   logical :: proj_cuf = .false.
   ! proj_cuf_ty: tile height of the projection kernels, 16 (blocks of 32 x 16, one per SM) or 8 (32 x 8,
-  ! two per SM); proj_cuf_div = .false.: the divergence by OpenACC, only the correction by CUDA
-  integer :: proj_cuf_ty = 16
+  ! two per SM; default: profile of 12 Dec 2026, divergence 3.8 against 4.1 ms, correction 7.7 against 7.8 ms);
+  ! proj_cuf_div = .false.: the divergence by OpenACC, only the correction by CUDA
+  integer :: proj_cuf_ty = 8
   logical :: proj_cuf_div = .true.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
