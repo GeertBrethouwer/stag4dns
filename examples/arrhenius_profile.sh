@@ -215,19 +215,25 @@ if [ -n "$NSYS" ]; then
     K=$($NSYS stats -q -r cuda_gpu_kern_sum rank0.nsys-rep 2>/dev/null)
     [ -n "$K" ] || K=$($NSYS stats -q -r gpukernsum rank0.nsys-rep 2>&1)
     echo "$K" | head -60
-    K=$($NSYS stats -q -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>/dev/null)
-    [ -n "$K" ] || K=$($NSYS stats -q -r gpumemtimesum rank0.nsys-rep 2>/dev/null)
+    # (stderr of the stats calls in stats.err, shown when a report comes out empty)
+    : > stats.err
+    K=$($NSYS stats -q -r cuda_gpu_mem_time_sum rank0.nsys-rep 2>>stats.err)
+    [ -n "$K" ] || K=$($NSYS stats -q -r gpumemtimesum rank0.nsys-rep 2>>stats.err)
+    [ -n "$K" ] || K="(no memops report; stats.err:)"$'\n'"$(tail -5 stats.err)"
     echo; echo "$K" | head -20
     echo; echo "---- GPU timeline of rank 0: idle time, overlap of streams, what the NCCL kernels follow"
-    $NSYS stats -q -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>/dev/null \
-      || $NSYS stats -q -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>/dev/null
-    python3 $S4/tools/nsys_gaps.py gputrace.csv mom_core || echo "(timeline analysis failed)"
+    $NSYS stats -q -r cuda_gpu_trace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err \
+      || $NSYS stats -q -r gputrace -f csv rank0.nsys-rep > gputrace.csv 2>>stats.err
+    python3 $S4/tools/nsys_gaps.py gputrace.csv mom_core || \
+      { echo "(timeline analysis failed; gputrace.csv: $(wc -c < gputrace.csv) bytes, first line:"; \
+        head -c 300 gputrace.csv | head -2; echo "stats.err:"; tail -5 stats.err; echo ")"; }
     echo; echo "---- what rank 0 does on the host while its GPU is idle"
     [ -f rank0.sqlite ] || $NSYS export --type sqlite -o rank0.sqlite rank0.nsys-rep > /dev/null 2>&1
     python3 $S4/tools/nsys_idle.py rank0.sqlite mom_core 20 || echo "(idle analysis failed)"
     echo; echo "---- CUDA API calls of rank 0 (host time, e.g. waiting in cudaStreamSynchronize)"
-    K=$($NSYS stats -q -r cuda_api_sum rank0.nsys-rep 2>/dev/null)
-    [ -n "$K" ] || K=$($NSYS stats -q -r cudaapisum rank0.nsys-rep 2>/dev/null)
+    K=$($NSYS stats -q -r cuda_api_sum rank0.nsys-rep 2>>stats.err)
+    [ -n "$K" ] || K=$($NSYS stats -q -r cudaapisum rank0.nsys-rep 2>>stats.err)
+    [ -n "$K" ] || K="(no API report; stats.err:)"$'\n'"$(tail -5 stats.err)"
     echo "$K" | head -22
   else
     echo "no report: see $OUT/nsys/run.log"; tail -20 run.log
