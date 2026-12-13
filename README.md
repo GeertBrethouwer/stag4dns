@@ -217,8 +217,8 @@ Production case: 2048 × 321 × 1536 points (Re = 18500, Re_τ ≈ 930), θ = ½
 
 | | no scalars | two scalars |
 |---|---|---|
-| CUDA Fortran kernels (default, `CUF=1`) | 0.34 s/step | 0.42 s/step |
-| OpenACC kernels only (`mom_cuf = scal_cuf = proj_cuf = .false.`) | 0.38 s/step | 0.48 s/step |
+| CUDA Fortran kernels (default, `CUF=1`) | 0.33 s/step | 0.42 s/step |
+| OpenACC kernels only (`mom_cuf = scal_cuf = proj_cuf = .false.`) | 0.39 s/step | 0.48 s/step |
 | first GPU version (two scalars: first measured, 10 Dec 2026) | 0.61 s/step | 0.54 s/step |
 
 Where a step goes (two scalars, CUDA Fortran kernels, ms per step of 0.42 s): momentum right-hand sides 123, scalars 84 (right-hand side and y-solves), implicit y-solves of u, v, w 38, projection 155 (transposes 57, band solve 20, FFTs 23, divergence 19, correction 35), halo exchanges 13, time-step limit 2.4.
