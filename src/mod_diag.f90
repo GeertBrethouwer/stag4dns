@@ -14,6 +14,8 @@ module mod_diag
   ! largest modified wavenumber (times the grid spacing) of the 4th-order convection operator:
   ! (9/8) sin(th) - (1/24) sin(3 th) at th = pi/2  ->  |lambda| dt = kconv*dt*sum|u_i|/d_i
   real(rp), parameter :: kconv = 7._rp/6._rp
+  ! conv_rate: maximum of each (j,k) row (device), reduced in a second, small kernel
+  real(rp), allocatable :: crow(:,:)
 contains
   !
   ! max over the grid of |u|/dx + |v|/dy + |w|/dz (the advective time-step limit is
@@ -25,17 +27,31 @@ contains
     integer  :: i, j, k, ierr, nxl_, nzl_, ny_
     nxl_ = nxl; nzl_ = nzl; ny_ = ny
     idx = 1/dx; idz = 1/dz
-    smax = 0._rp
-    !$acc parallel loop gang collapse(2) default(present) private(h) reduction(max:smax)
+    if (.not. allocated(crow)) then
+      allocate(crow(ny_, nzl_))
+      !$acc enter data create(crow)
+    end if
+    ! maximum of each row (one gang per (j,k), vector reduction only): a gang reduction over the
+    ! ny*nzl rows (more than 65535 gangs) left the GPU idle for about the kernel time afterwards
+    !$acc parallel loop gang collapse(2) default(present) private(h, smax)
     do k = 1, nzl_
       do j = 1, ny_
         h = hc(j)
+        smax = 0._rp
         !$acc loop vector private(s) reduction(max:smax)
         do i = 1, nxl_
           s = abs(u(i,j,k))*idx + abs(w(i,j,k))*idz &
             + 0.5_rp*(abs(v(i,j,k))+abs(v(i,j-1,k)))/h
           smax = max(smax, s)
         end do
+        crow(j,k) = smax
+      end do
+    end do
+    smax = 0._rp
+    !$acc parallel loop collapse(2) default(present) reduction(max:smax)
+    do k = 1, nzl_
+      do j = 1, ny_
+        smax = max(smax, crow(j,k))
       end do
     end do
     call MPI_Allreduce(smax, gmax, 1, MPI_DOUBLE_PRECISION, MPI_MAX, comm_cart, ierr)
