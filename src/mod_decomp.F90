@@ -36,7 +36,7 @@ module mod_decomp
   private
   public :: myid, nproc, comm_cart, comm_x, comm_z, p1, p2, coord, &
             nx, ny, nz, nxl, nzl, nyx, nyz, ioff, koff, jlo, jhi, &
-            decomp_init, decomp_finalize, halo_xz, halo_xz2, halo_xz3, &
+            decomp_init, decomp_finalize, halo_xz, halo_xz2, halo_xz3, halo_xzn, halo_bufs, &
             transpose_y_to_x, transpose_x_to_y, transpose_y_to_z, transpose_z_to_y, &
             slab, nxs, xoffs, nhx, transpose_y_to_s, transpose_s_to_y, abort_run
   integer :: myid, nproc, comm_cart, comm_x, comm_z
@@ -446,6 +446,49 @@ contains
       call hz_unpack(a, 0, 3); call hz_unpack(b, 1, 3); call hz_unpack(c, 2, 3)
     end if
   end subroutine halo_xz3
+  !
+  ! halo_xzn: u, v, w and the ns fields of s (e.g. the scalars) with one z exchange (one NCCL group);
+  ! needs halo buffers for 3+ns fields (halo_bufs)
+  subroutine halo_xzn(a, b, c, s, ns)
+    integer, intent(in) :: ns
+    real(rp), intent(inout), dimension(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng) :: a, b, c
+    real(rp), intent(inout) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng, ns)
+    integer :: n, nf
+    nf = 3 + ns
+    call halo_x(a); call halo_x(b); call halo_x(c)
+    do n = 1, ns
+      call halo_x(s(:,:,:,n))
+    end do
+    if (p2 == 1) then
+      call halo_z_local(a); call halo_z_local(b); call halo_z_local(c)
+      do n = 1, ns
+        call halo_z_local(s(:,:,:,n))
+      end do
+    else
+      call hz_pack(a, 0, nf); call hz_pack(b, 1, nf); call hz_pack(c, 2, nf)
+      do n = 1, ns
+        call hz_pack(s(:,:,:,n), 2+n, nf)
+      end do
+      call hz_exchange(nf)
+      call hz_unpack(a, 0, nf); call hz_unpack(b, 1, nf); call hz_unpack(c, 2, nf)
+      do n = 1, ns
+        call hz_unpack(s(:,:,:,n), 2+n, nf)
+      end do
+    end if
+  end subroutine halo_xzn
+  !
+  ! halo buffers large enough for the z exchange of nf fields at once (decomp_init: 3)
+  subroutine halo_bufs(nf)
+    integer, intent(in) :: nf
+    integer :: nh
+    nh = ng*(jhi-jlo+1)*max(nzl, 2*nf*(nxl+2*ng))
+    if (nh <= size(hbuf_s)) return
+    !$acc exit data delete(hbuf_s, hbuf_r)
+    deallocate(hbuf_s, hbuf_r)
+    allocate(hbuf_s(nh), hbuf_r(nh))
+    hbuf_s = 0; hbuf_r = 0
+    !$acc enter data copyin(hbuf_s, hbuf_r)
+  end subroutine halo_bufs
   !
   subroutine halo_x(a)
     real(rp), intent(inout) :: a(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)

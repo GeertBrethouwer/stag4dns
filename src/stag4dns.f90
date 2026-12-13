@@ -17,7 +17,7 @@ program stag4dns
   use mod_types
   use mod_param, ny_pts => ny
   use mod_decomp, only: decomp_init, decomp_finalize, myid, nxl, nzl, ioff, koff, jlo, jhi, ny, &
-                        halo_xz, halo_xz2, abort_run, p1d => p1, p2d => p2, nproc, comm_cart
+                        halo_xz, halo_xz2, halo_xzn, halo_bufs, abort_run, p1d => p1, p2d => p2, nproc, comm_cart
   use mod_grid
   use mod_poisson
   use mod_rhs
@@ -44,6 +44,7 @@ program stag4dns
   call read_input(n)
   timers_on = timing; timers_sync = timing_sync
   call decomp_init(nx, ny_pts-1, nz, pdims(1), pdims(2))
+  if (nscal > 0) call halo_bufs(3 + nscal)   ! u, v, w and the scalars in one z exchange (update_bcs_us)
   call grid_init()
   call poisson_init()
   call implicit_init()
@@ -189,7 +190,7 @@ program stag4dns
                           0._rp, 0._rp, 0._rp, 0._rp)
           call rk_update_s(n, rk_gam(s), rk_zet(s))
         end if
-        call update_bcs_s(sc(:,:,:,n), sbc_bot(n), sbc_top(n), sval_bot(n), sval_top(n), yc)
+        ! (halos of the scalars: with those of u, v, w after the y-solves, update_bcs_us)
       end do
       if (nscal > 0) call toc('scalars')
       if (visc_theta > 0._rp) then
@@ -203,7 +204,11 @@ program stag4dns
         call rk_update(rk_gam(s), rk_zet(s))
         call toc('rk_update')
       end if
-      call update_bcs(u, v, w, uwall_bot, uwall_top)
+      if (nscal > 0) then
+        call update_bcs_us()
+      else
+        call update_bcs(u, v, w, uwall_bot, uwall_top)
+      end if
       ! (constant flow rate: the shift of u is applied in the velocity correction, see cfr_shift)
       call tic('projection')
       if (visc_theta > 0._rp) then
@@ -267,6 +272,19 @@ program stag4dns
   call MPI_Finalize(ierr)
   !
 contains
+  !
+  ! update_bcs for u, v, w and update_bcs_s for all scalars, with one z exchange for all fields
+  ! (one NCCL group instead of 1 + nscal; same results)
+  subroutine update_bcs_us()
+    integer :: n
+    call tic('bc:halo_xz'); call halo_xzn(u, v, w, sc, nscal); call toc('bc:halo_xz')
+    call tic('bc:ghost_y')
+    call bc_ghost_y(u, v, w, uwall_bot, uwall_top)
+    do n = 1, nscal
+      call bc_ghost_s(sc(:,:,:,n), sbc_bot(n), sbc_top(n), sval_bot(n), sval_top(n), yc)
+    end do
+    call toc('bc:ghost_y')
+  end subroutine update_bcs_us
   !
   ! adaptive time step: dt grows by at most dt_growth, bounded by dt_max and the stability limits
   !   advection     cfl      >= |lambda dt| (imaginary axis; RK3 sqrt(3), 4 stages sqrt(8))

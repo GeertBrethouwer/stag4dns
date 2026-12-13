@@ -26,7 +26,7 @@ module mod_scalar
 #endif
   implicit none
   private
-  public :: update_bcs_s, scalar_rhs
+  public :: update_bcs_s, bc_ghost_s, scalar_rhs
   ! scal_cuf: the result of the CUDA kernel is compared once per mode (first call) with that of the OpenACC
   ! code; if they differ, the OpenACC kernel is used from then on (see check_scuf)
   logical :: scuf_checked(0:1) = .false., scuf_ref = .false.
@@ -37,10 +37,17 @@ contains
     real(rp), intent(inout) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
     character(len=1), intent(in) :: bcb, bct
     real(rp), intent(in) :: vb, vt, yc(jlo:jhi)
+    call tic('bc:halo_xz'); call halo_xz(s); call toc('bc:halo_xz')
+    call tic('bc:ghost_y'); call bc_ghost_s(s, bcb, bct, vb, vt, yc); call toc('bc:ghost_y')
+  end subroutine update_bcs_s
+  !
+  ! y ghost rows of a scalar (after its x/z halo exchange: the halo columns included)
+  subroutine bc_ghost_s(s, bcb, bct, vb, vt, yc)
+    real(rp), intent(inout) :: s(1-ng:nxl+ng, jlo:jhi, 1-ng:nzl+ng)
+    character(len=1), intent(in) :: bcb, bct
+    real(rp), intent(in) :: vb, vt, yc(jlo:jhi)
     integer :: i, k, m, n
     logical :: nb, nt
-    call tic('bc:halo_xz'); call halo_xz(s); call toc('bc:halo_xz')
-    call tic('bc:ghost_y')
     n = ny; nb = (bcb == 'N'); nt = (bct == 'N')
     !$acc parallel loop collapse(2) default(present)
     do k = 1-ng, nzl+ng
@@ -60,8 +67,7 @@ contains
         end do
       end do
     end do
-    call toc('bc:ghost_y')
-  end subroutine update_bcs_s
+  end subroutine bc_ghost_s
   !
   ! N = -div(u s) + kappa*(Lx + Lz + yvis*Ly)(s) + qc + qu*u
 !   mode 0: rs = N  (yvis = 1: wall-normal diffusion explicit)
