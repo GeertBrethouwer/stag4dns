@@ -19,7 +19,7 @@ module mod_scalar
   use mod_types
   use mod_decomp
   use mod_timer
-  use mod_param, only: zmarch, kchunk, scal_cuf
+  use mod_param, only: kchunk, scal_cuf
 #ifdef _CUF
   use mod_cuf, only: scal_cuf_run
   use mod_rhs, only: copy3, max_diff
@@ -111,40 +111,18 @@ contains
 #endif
       return
     end if
-    ! loop order: zmarch (see mod_rhs); the loop body is in scal_rhs.inc
-    if (kchunk > 1) then
-      ! each thread steps through kchunk consecutive z points
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
-      do kb = 1, nkb
-        do j = 1, ny_
-          do i = 1, nxl_
-            !$acc loop seq
-            do k = (kb-1)*kc+1, min(kb*kc, nzl_)
-#include "scal_rhs.inc"
-            end do
-          end do
-        end do
-      end do
-    else if (zmarch) then
-      !$acc parallel loop gang vector collapse(2) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
+    ! each thread steps through kchunk consecutive z points (see mod_rhs); the loop body is in scal_rhs.inc
+    !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
+    do kb = 1, nkb
       do j = 1, ny_
         do i = 1, nxl_
           !$acc loop seq
-          do k = 1, nzl_
+          do k = (kb-1)*kc+1, min(kb*kc, nzl_)
 #include "scal_rhs.inc"
           end do
         end do
       end do
-    else
-      !$acc parallel loop gang vector collapse(3) default(present) private(cx,cy,cz,vl,lap,uc,rn,a)
-      do k = 1, nzl_
-        do j = 1, ny_
-          do i = 1, nxl_
-#include "scal_rhs.inc"
-          end do
-        end do
-      end do
-    end if
+    end do
   end subroutine scalar_rhs
 #ifdef _CUF
   !

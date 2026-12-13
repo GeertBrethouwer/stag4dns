@@ -7,9 +7,8 @@
 # Put input.nml in a run directory and submit from there, with your project:
 #   sbatch -A <your-project> $HOME/stag4dns/examples/arrhenius_job.sh
 # (or set the project below). The output is in slurm-<jobid>.out, the build log in build.log.
-# The build (configs/arrhenius.mk) includes the CUDA Fortran kernels of mod_cuf.F90; to use them (faster,
-# results bit-identical to the OpenACC kernels), put in &parallel of input.nml:
-#   mom_cuf = .true., scal_cuf = .true., proj_cuf = .true.
+# The build (configs/arrhenius.mk) includes the CUDA Fortran kernels of mod_cuf.F90, which are used by
+# default (faster, results bit-identical to the OpenACC kernels; switches mom_cuf, scal_cuf, proj_cuf).
 #
 #SBATCH -J stag4dns
 ##SBATCH -A naiss20XX-X-XX-gpu     # your project (or sbatch -A ...)

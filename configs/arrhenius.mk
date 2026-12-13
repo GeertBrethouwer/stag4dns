@@ -19,12 +19,7 @@ NCCL   := 1          # NCCL transposes/halo exchanges (transpose_lib = 'auto'/'n
 GPU_CC := cc90
 # -tp=neoverse-v2 targets the Grace CPU (host code); the GPU code is generated for sm_90
 FFLAGS := -O3 -fast -tp=neoverse-v2
-# register limit of the momentum RHS kernels: none (profile of 5 Dec 2026: with the default loop order,
-# kchunk = 16, a limit of 128 registers spills; 128 helps only with kchunk = 0, zmarch = .false.)
-RHS_MAXREG := 0
-# register limit of the y-solves of mod_implicit: none (profile of 12 Dec 2026: 64 and 80 spill and are slower)
-IMPL_MAXREG ?= 0
-# CUDA Fortran kernels of mod_cuf.F90 (momentum and scalar right-hand sides, shared-memory tiling): built in;
-# used with mom_cuf = .true., scal_cuf = .true. in &parallel (profile of 11 Dec 2026, 2048x321x1536 on 4 GPUs:
-# 0.444 instead of 0.495 s/step with two scalars, results bit-identical). make ... CUF=0: OpenACC kernels only.
+# CUDA Fortran kernels of mod_cuf.F90 (momentum and scalar right-hand sides, projection; shared-memory
+# tiling): built in and used by default (switches mom_cuf, scal_cuf, proj_cuf in &parallel; 2048x321x1536 on
+# 4 GPUs with two scalars: 0.42 instead of 0.48 s/step, results bit-identical). make ... CUF=0: OpenACC only.
 CUF ?= 1

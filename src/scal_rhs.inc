@@ -1,4 +1,4 @@
-! body of the scal_rhs loop over (i,j,k) of mod_scalar.f90, included three times (see zmarch)
+! body of the scal_rhs loop over (i,j,k) of mod_scalar.f90, included in scalar_rhs (OpenACC loop)
 ! s at the centre i: fluxing u at faces i (+1/2), i-1 (-1/2), i+1 (+3/2), i-2 (-3/2)
 cx = a1*(u(i,j,k)*(s(i,j,k)+s(i+1,j,k)) - u(i-1,j,k)*(s(i-1,j,k)+s(i,j,k))) &
    - a3*(u(i+1,j,k)*(s(i,j,k)+s(i+3,j,k)) - u(i-2,j,k)*(s(i-3,j,k)+s(i,j,k)))

@@ -17,7 +17,7 @@
 !   * transpose_lib: 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'; HiCHAN's
 !     'cudecomp'/'diezdecomp' mean 'auto' here
 !   * extensions: uwall_bot, uwall_top (&physics, Couette flow);
-!     sinit(n) = 'mode' with smode_file (&scalars); zmarch, kchunk (&parallel, loop order of the rhs kernels)
+!     sinit(n) = 'mode' with smode_file (&scalars); kchunk, tr_chunks, mom_cuf, scal_cuf, proj_cuf (&parallel)
 !-----------------------------------------------------------------------
 module mod_param
   use mpi
@@ -97,35 +97,20 @@ module mod_param
   character(len=12) :: transpose_lib = 'auto'      ! 'auto' (NCCL in the GPU build, else MPI), 'nccl' or 'mpi'
   character(len=8)  :: transpose_prec = 'double'
   integer :: cudecomp_t_backend = 0
-  ! stag4dns extension: loop order of the momentum and scalar right-hand-side kernels on the GPU:
-  ! .true. = each thread steps through z (parallel over x and y), .false. = one thread per point;
-  ! kchunk > 1: each thread steps through kchunk consecutive z points (overrides zmarch)
-  ! (profile of 5 Dec 2026, momentum kernels on GH200: kchunk = 16 without register limit 44.6 ms,
-  !  zmarch = .false. with 128 registers 48.2 ms, zmarch = .true. 54.1 ms)
-  logical :: zmarch = .false.
+  ! stag4dns extension: the right-hand-side kernels (OpenACC) step through kchunk consecutive z points
+  ! per thread (profile of 5 Dec 2026: fastest loop order on GH200)
   integer :: kchunk = 16
-  ! stag4dns extension: momentum kernels split into the convective part and the rest (two kernels
-  ! per component, fewer registers each; same results)
-  logical :: mom_split = .false.
-  ! stag4dns extension (test): the momentum equations (whole right-hand sides) by CUDA Fortran kernels
-  ! with shared-memory tiling (mod_cuf.F90; only in a GPU build with make ... CUF=1)
-  logical :: mom_cuf = .false.
-  ! equations done by the CUDA Fortran kernels with mom_cuf (any of the letters u, v, w)
+  ! stag4dns extensions, CUDA Fortran kernels with shared-memory tiling (mod_cuf.F90; only in a GPU build
+  ! with make ... CUF=1, otherwise the OpenACC kernels are used): the momentum right-hand sides (mom_cuf;
+  ! equations chosen with mom_cuf_eqs, any of the letters u, v, w), the scalar right-hand side (scal_cuf),
+  ! the divergence and velocity correction of the projection (proj_cuf). Each is checked against the
+  ! OpenACC code at its first call (falls back to it on any difference). Default: on in a CUF=1 build.
+#ifdef _CUF
+  logical :: mom_cuf = .true., scal_cuf = .true., proj_cuf = .true.
+#else
+  logical :: mom_cuf = .false., scal_cuf = .false., proj_cuf = .false.
+#endif
   character(len=3) :: mom_cuf_eqs = 'uvw'
-  ! mom_cuf_u2 (test): the u-equation by mom_u2_kernel (two adjacent y-rows per thread) instead of
-  ! mom_u_kernel (same results)
-  logical :: mom_cuf_u2 = .false.
-  ! stag4dns extension (test): the scalar right-hand side (scalar_rhs) by a CUDA Fortran kernel
-  ! (mod_cuf.F90; only with CUF=1)
-  logical :: scal_cuf = .false.
-  ! stag4dns extension: the divergence and the velocity correction of the incremental projection by
-  ! CUDA Fortran kernels (mod_cuf.F90; only with CUF=1)
-  logical :: proj_cuf = .false.
-  ! proj_cuf_ty: tile height of the projection kernels, 16 (blocks of 32 x 16, one per SM) or 8 (32 x 8,
-  ! two per SM; default: profile of 12 Dec 2026, divergence 3.8 against 4.1 ms, correction 7.7 against 7.8 ms);
-  ! proj_cuf_div = .false.: the divergence by OpenACC, only the correction by CUDA
-  integer :: proj_cuf_ty = 8
-  logical :: proj_cuf_div = .true.
   ! stag4dns extension: the slab transposes of the Poisson solver (NCCL) are done in tr_chunks pieces
   ! (ranges of y), so that the packing of one piece overlaps the communication of the previous one
   ! (1 = in one piece, without overlap)
@@ -168,9 +153,8 @@ contains
                        scal_form, smode_file
     namelist /buoyancy/ gravity, ri
     namelist /parallel/ pdims, transpose_lib, transpose_prec, cudecomp_t_backend, cudecomp_enable_nccl, &
-                        cudecomp_enable_nvshmem, fft_2d, zmarch, kchunk, tr_chunks, mom_split, mom_cuf, &
-                        mom_cuf_eqs, scal_cuf, proj_cuf, &
-                        proj_cuf_ty, proj_cuf_div, mom_cuf_u2
+                        cudecomp_enable_nvshmem, fft_2d, kchunk, tr_chunks, mom_cuf, &
+                        mom_cuf_eqs, scal_cuf, proj_cuf
     open(newunit=iu, file='input.nml', status='old', action='read', iostat=ios)
     if (ios /= 0) call abort_input('cannot open input.nml')
     read(iu, nml=grid,     iostat=ios); if (ios /= 0) call abort_input('error reading namelist &grid')
@@ -205,20 +189,10 @@ contains
     if (ls_nmin < 1 .or. ls_nmax < ls_nmin) call abort_input('&init: 1 <= ls_nmin <= ls_nmax required')
     if (len_trim(samples_dir) == 0) samples_dir = trim(data_dir)//'/samples'
 #ifndef _CUF
-    if (mom_cuf) then
-      if (myid == 0) write(*,'(a)') 'NOTE: mom_cuf = .true. needs a GPU build with CUF=1 (make ... CUF=1); ignored'
-      mom_cuf = .false.
-    end if
-    if (scal_cuf) then
-      if (myid == 0) write(*,'(a)') 'NOTE: scal_cuf = .true. needs a GPU build with CUF=1 (make ... CUF=1); ignored'
-      scal_cuf = .false.
-    end if
-    if (proj_cuf) then
-      if (myid == 0) write(*,'(a)') 'NOTE: proj_cuf = .true. needs a GPU build with CUF=1 (make ... CUF=1); ignored'
-      proj_cuf = .false.
-    end if
+    ! no CUDA Fortran kernels in this build (CUF=0 or CPU): OpenACC / CPU loops
+    mom_cuf = .false.; scal_cuf = .false.; proj_cuf = .false.
 #endif
-    if (proj_cuf_ty /= 16 .and. proj_cuf_ty /= 8) call abort_input('proj_cuf_ty must be 16 or 8')
+    if (kchunk < 1) call abort_input('kchunk must be >= 1')
     if (rk_stages == 4) then
       rk_gam = rk4_gam; rk_zet = rk4_zet
     else
@@ -274,25 +248,10 @@ contains
     write(*,f1) 'output directory', trim(data_dir)
     if (tr_chunks > 1) &
       write(*,'(a,i0,a)') '  slab transposes (NCCL): ', tr_chunks, ' pieces, packing overlapped with NCCL (tr_chunks)'
-    if (kchunk > 1) then
-      write(*,'(a,i0,a)') '  rhs kernels: runs of ', kchunk, ' z points per thread (kchunk)'
-    else if (zmarch) then
-      write(*,'(a)') '  rhs kernels: each thread steps through z (zmarch = .true.)'
-    end if
-    if (mom_split) write(*,'(a)') '  momentum kernels: convective part and rest in separate kernels (mom_split)'
+    write(*,'(a,i0,a)') '  rhs kernels: runs of ', kchunk, ' z points per thread (kchunk)'
     if (mom_cuf) write(*,'(3a)') '  momentum equations ', trim(mom_cuf_eqs), ': CUDA Fortran kernels of mod_cuf (mom_cuf)'
-    if (mom_cuf .and. mom_cuf_u2 .and. index(mom_cuf_eqs, 'u') > 0) &
-      write(*,'(a)') '  u-equation: two y-rows per thread (mom_u2_kernel, mom_cuf_u2)'
     if (scal_cuf) write(*,'(a)') '  scalar right-hand side: CUDA Fortran kernel of mod_cuf (scal_cuf)'
-    if (proj_cuf) then
-      if (proj_cuf_div) then
-        write(*,'(a,i0,a)') '  projection (divergence, velocity correction): CUDA Fortran kernels of mod_cuf ' // &
-          '(proj_cuf), tiles 32 x ', proj_cuf_ty, ' (proj_cuf_ty)'
-      else
-        write(*,'(a,i0,a)') '  projection (velocity correction only, proj_cuf_div = F): CUDA Fortran kernel ' // &
-          'of mod_cuf (proj_cuf), tiles 32 x ', proj_cuf_ty, ' (proj_cuf_ty)'
-      end if
-    end if
+    if (proj_cuf) write(*,'(a)') '  projection (divergence, velocity correction): CUDA Fortran kernels of mod_cuf (proj_cuf)'
     ! HiCHAN items without effect here
     if (fd_order /= 6 .or. .not. dealias .or. fft_2d) &
       write(*,'(a)') '  note: fd_order, dealias, fft_2d are HiCHAN settings and are ignored (4th-order FD)'

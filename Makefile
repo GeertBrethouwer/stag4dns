@@ -42,35 +42,16 @@ DEFINES  :=
 INCS     :=
 LIBS     :=
 COBJ     :=
-RHS_MAXREG ?= 0
-IMPL_MAXREG ?= 0
-# U2MINB=n (CUF=1): minimum blocks per SM in the launch bound of mom_u2_kernel (mod_cuf.F90; default 2,
-#   at most 128 registers; 1: up to 255)
-U2MINB ?=
 
 ifeq ($(strip $(GPU)),1)
   # NVIDIA HPC SDK (nvfortran): OpenACC on the GPU, cuFFT
   FFLAGS  ?= -O3 -fast
   FFLAGS  += -cpp -acc -cuda -gpu=$(GPU_CC) -Minfo=accel
-  # RHS_MAXREG=n: register limit of the GPU kernels of mod_rhs (momentum right-hand side) only, e.g.
-  #   make CONFIG=configs/arrhenius.mk RHS_MAXREG=128      (0: no limit)
-  # (a separate variable XFLAGS in the compile rules: a CONFIG file may define FFLAGS with :=)
-  ifneq ($(filter-out 0,$(strip $(RHS_MAXREG))),)
-    $(BUILDDIR)/mod_rhs.o: private XFLAGS = -gpu=$(GPU_CC),maxregcount:$(strip $(RHS_MAXREG))
-  endif
-  # IMPL_MAXREG=n: the same for the column solvers of mod_implicit (helmholtz_oop, helmholtz_oop2), e.g.
-  #   make CONFIG=configs/arrhenius.mk IMPL_MAXREG=64      (0: no limit)
-  ifneq ($(filter-out 0,$(strip $(IMPL_MAXREG))),)
-    $(BUILDDIR)/mod_implicit.o: private XFLAGS = -gpu=$(GPU_CC),maxregcount:$(strip $(IMPL_MAXREG))
-  endif
   MODFLAG := -module $(BUILDDIR)
   DEFINES += -D_GPU
-  # CUF=1: CUDA Fortran test kernels of mod_cuf.F90 (switches mom_cuf, scal_cuf in &parallel)
+  # CUF=1: CUDA Fortran kernels of mod_cuf.F90 (switches mom_cuf, scal_cuf, proj_cuf in &parallel)
   ifeq ($(strip $(CUF)),1)
     DEFINES += -D_CUF
-    ifneq ($(strip $(U2MINB)),)
-      DEFINES += -DU2MINB=$(strip $(U2MINB))
-    endif
     CUFSRC  := src/mod_cuf.F90
   endif
   ifeq ($(strip $(NCCL)),1)
@@ -122,22 +103,22 @@ $(BUILDDIR):
 
 # processor type + compiler settings of the build (rebuild everything when they change)
 STAMP := $(BUILDDIR)/.arch
-STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS) rhs_maxreg=$(strip $(RHS_MAXREG)) impl_maxreg=$(strip $(IMPL_MAXREG))
+STAMPTXT := $(shell uname -m) $(FC) $(CC) $(FFLAGS) $(DEFINES) $(LIBS)
 $(STAMP): FORCE | $(BUILDDIR)
 	@echo '$(STAMPTXT)' | cmp -s - $@ || echo '$(STAMPTXT)' > $@
 FORCE:
 
 # sources are compiled in the order of SRC (module dependencies)
 $(BUILDDIR)/%.o: src/%.f90 $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 $(BUILDDIR)/%.o: src/%.F90 $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 $(BUILDDIR)/s4_nccl.o: src/s4_nccl.c $(STAMP) | $(BUILDDIR)
 	$(CC) -O2 -c $< -o $@
 $(BUILDDIR)/mock_nccl.o: tests/mock_nccl.c $(STAMP) | $(BUILDDIR)
 	$(CC) -O2 -c $< -o $@
 $(BUILDDIR)/%.o: tests/%.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 # module dependencies
 $(BUILDDIR)/mod_param.o:    $(BUILDDIR)/mod_types.o
@@ -160,7 +141,7 @@ stag4dns: $(OBJ) $(COBJ) $(BUILDDIR)/stag4dns.o
 	$(FC) $(FFLAGS) -o $@ $^ $(LIBS)
 
 $(BUILDDIR)/stag4dns.o: src/stag4dns.f90 $(OBJ) $(STAMP) | $(BUILDDIR)
-	$(FC) $(FFLAGS) $(XFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
+	$(FC) $(FFLAGS) $(DEFINES) $(INCS) $(MODFLAG) -c $< -o $@
 
 tests: $(TESTS)
 $(TESTS): %: $(OBJ) $(COBJ) $(BUILDDIR)/%.o
