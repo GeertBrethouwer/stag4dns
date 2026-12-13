@@ -214,7 +214,7 @@ contains
   ! and the per-point costs of the barriers, loop and indices are halved. Tile loads: each thread loads
   ! the rows tj + 8 s (s = 0, 1, 2) of the tile arrays (instead of tj, tj + TY of mom_u_kernel).
   ! Launch bound (256, U2MINB): U2MINB = 2 (default) caps the registers at 128 as for mom_u_kernel
-  ! (two blocks of 8 warps per SM); build with DEFINES=-DU2MINB=1 to allow up to 255 (one block per SM).
+  ! (two blocks of 8 warps per SM); build with make ... CUF=1 U2MINB=1 to allow up to 255 (one block per SM).
 #ifndef U2MINB
 #define U2MINB 2
 #endif

@@ -48,6 +48,9 @@
 #   P2P_MB      sizes (MB per rank) of the GPU exchange benchmark tools/p2p_bench.c in section 12 (default
 #               "2016 504 126": one whole slab transpose of the production case, a quarter (tr_chunks = 4),
 #               a sixteenth; "" = no section 12)
+#   U2MINB      if set (e.g. 1): extra CUF=1 build with make ... U2MINB=$U2MINB (launch bound of
+#               mom_u2_kernel: 1 = up to 255 registers, one block per SM), used by the mom_cuf_u2 runs
+#               (section 5 variant with mom_cuf_u2=.true., section 9 n,pu2); default empty: the CUF build
 #   PROJ_TYS    tile heights of the projection kernels measured in section 11 (default 8)
 #   TR_CHUNKS   values of tr_chunks (&parallel, pieces of the slab transposes) to time in section 6
 #               (default "1 2 4 8"; "" = none); NSTEP_TR steps each (default 10)
@@ -110,6 +113,17 @@ if [ "$CUF" = 1 ]; then
     CUFMSG="CUF build FAILED (mom_cuf variants skipped), $OUT/build_cuf.log:"$'\n'"$(grep -iE -B2 -A3 'error|severe' $OUT/build_cuf.log | head -40)"
   fi
   echo "$CUFMSG"
+fi
+# CUF=1 build with another launch bound of mom_u2_kernel (U2MINB), for the mom_cuf_u2 runs
+XU2=$XC; U2LAB=
+if [ -n "$XC" ] && [ -n "$U2MINB" ]; then
+  if (cd $S4 && make -j 1 CONFIG=configs/arrhenius.mk CUF=1 U2MINB=$U2MINB) > $OUT/build_u2.log 2>&1; then
+    cp $S4/stag4dns $OUT/bin/stag4dns_cuf_u2m$U2MINB; XU2=$OUT/bin/stag4dns_cuf_u2m$U2MINB; U2LAB=" U2MINB=$U2MINB"
+    echo "CUF build U2MINB=$U2MINB: ok"
+  else
+    echo "CUF build U2MINB=$U2MINB FAILED ($OUT/build_u2.log); mom_cuf_u2 runs use the CUF build"
+    grep -iE -B2 -A3 'error|severe' $OUT/build_u2.log | head -20
+  fi
 fi
 # builds with a register limit of the y-solves (section 10), CUF=1 as in production
 IMPLB=
@@ -283,11 +297,12 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
       [ -n "$XC" ] || { echo "== variant $z skipped (no CUF build)"; continue; }
       B=$XC ;;
     esac
+    case ,$z, in *,mom_cuf_u2=.true.,*) B=$XU2 ;; esac
     for it in ${z//,/ }; do zz="$zz parallel:$it"; done
     python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml $zz
     echo "== variant RHS_MAXREG=$r $z"
     # CUDA Fortran variant: also the full section set, for its stall reasons
-    if [ $B = "$XC" ]; then
+    if [ $B = "$XC" ] || [ $B = "$XU2" ]; then
       export PROF="$NCU --set full --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT --import-source no -f -o $V/rank0"
     else
       export PROF="$NCU --metrics $M -k regex:$VAR_KERNELS -c $VAR_COUNT -f -o $V/rank0"
@@ -295,13 +310,13 @@ if [ -n "$NCU" ] && [ -n "$MAXREGS" ] && [ -n "$LOOPS" ]; then
     srun --mpi=pmix env $NCCL_TASK_ENV $OUT/rank0.sh $B > run.log 2>&1
     echo "  exit code $?; $V/run.log"
     {
-    echo; echo "---- RHS_MAXREG=$r (0: no limit), $z $([ $B = "$XC" ] && echo '(CUF=1 build, default register limit)')"
+    echo; echo "---- RHS_MAXREG=$r (0: no limit), $z $([ $B = "$XC" ] && echo '(CUF=1 build, default register limit)')$([ $B = "$XU2" ] && [ $B != "$XC" ] && echo "(CUF=1 build$U2LAB)")"
     grep 'mom_cuf' run.log
     echo "compiled with: $(grep -o '\-gpu=[^ ]*' $OUT/build_r$r.log 2>/dev/null | sort -u | tr '\n' ' ')"
     if [ -f rank0.ncu-rep ]; then
       $NCU -i rank0.ncu-rep --page raw --csv --metrics $M > metrics.csv 2> metrics.err
       python3 $S4/tools/ncu_summary.py metrics.csv $NPTS | head -n -3 || echo "(summary failed)"
-      if [ $B = "$XC" ]; then
+      if [ $B = "$XC" ] || [ $B = "$XU2" ]; then
         $NCU -i rank0.ncu-rep --page raw --csv > raw_all.csv 2> raw_all.err
         python3 $S4/tools/ncu_stalls.py raw_all.csv 'mod_cuf' $NPTS || { echo "(stalls failed)"; head -3 raw_all.err; }
         $NCU -i rank0.ncu-rep --page details > details.txt 2>&1
@@ -423,7 +438,7 @@ if [ -n "$NSCAL" ]; then
       [ $c = cuf ] && { V=$OUT/scal_${n}_cuf; B=$XC; lab="$n,cuf"; }
       [ $c = all ] && { V=$OUT/scal_${n}_all; B=$XC; lab="$n,all"; }
       [ $c = prj ] && { V=$OUT/scal_${n}_prj; B=$XC; lab="$n,prj"; }
-      [ $c = pu2 ] && { V=$OUT/scal_${n}_pu2; B=$XC; lab="$n,pu2"; }
+      [ $c = pu2 ] && { V=$OUT/scal_${n}_pu2; B=$XU2; lab="$n,pu2"; }
       mkdir -p $V/data; cd $V
       mknml $V $NSTEP_TR
       python3 $S4/tools/nml_set.py $V/input.nml $V/input.nml scalars:nscal=$n
@@ -474,7 +489,7 @@ if [ -n "$NSCAL" ]; then
       grep -E 'cuf check|_cuf: launch|WARNING' $OUT/scal_${n}_prj/run.log | sed 's/^/  /'
     fi
     if [ -f $OUT/scal_${n}_pu2/run.log ]; then
-      echo "---- timers, nscal=$n, production settings and mom_cuf_u2=.true."
+      echo "---- timers, nscal=$n, production settings and mom_cuf_u2=.true.$U2LAB"
       sed -n '/^ name /,/^ ----/p' $OUT/scal_${n}_pu2/run.log | grep -v '^ ----'
       echo "  last step: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_pu2/run.log | tail -1)"
       echo "  same step, n,prj: $(grep -E '^ +step +[0-9]+ +t = ' $OUT/scal_${n}_prj/run.log | tail -1)"

@@ -44,6 +44,9 @@ LIBS     :=
 COBJ     :=
 RHS_MAXREG ?= 0
 IMPL_MAXREG ?= 0
+# U2MINB=n (CUF=1): minimum blocks per SM in the launch bound of mom_u2_kernel (mod_cuf.F90; default 2,
+#   at most 128 registers; 1: up to 255)
+U2MINB ?=
 
 ifeq ($(strip $(GPU)),1)
   # NVIDIA HPC SDK (nvfortran): OpenACC on the GPU, cuFFT
@@ -65,6 +68,9 @@ ifeq ($(strip $(GPU)),1)
   # CUF=1: CUDA Fortran test kernels of mod_cuf.F90 (switches mom_cuf, scal_cuf in &parallel)
   ifeq ($(strip $(CUF)),1)
     DEFINES += -D_CUF
+    ifneq ($(strip $(U2MINB)),)
+      DEFINES += -DU2MINB=$(strip $(U2MINB))
+    endif
     CUFSRC  := src/mod_cuf.F90
   endif
   ifeq ($(strip $(NCCL)),1)
